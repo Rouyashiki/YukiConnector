@@ -1,0 +1,12 @@
+[submodule "third_party/yukilinker"]
+	path = third_party/yukilinker
+	url = https://github.com/Rouyashiki/YukiLinker.git
+	branch = main
+[submodule "third_party/yukiplt"]
+	path = third_party/yukiplt
+	url = https://github.com/Rouyashiki/YukiPLT.git
+	branch = main
+[submodule "third_party/yukiihook"]
+	path = third_party/yukiihook
+	url = https://github.com/Rouyashiki/YukiIhook.git
+	branch = main
