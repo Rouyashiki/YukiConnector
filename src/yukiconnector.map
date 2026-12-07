@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Rouyashiki <https://rouyashiki.org>
+
+{
+  global:
+    /* Optional cross-DSO CFI entry point; singleton glob links non-CFI builds cleanly. */
+    __cfi_chec[k];
+    yukiconnector_c_*;
+  local:
+    *;
+};
