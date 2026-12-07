@@ -1,0 +1,55 @@
+# C and C++ API
+
+`<yukiconnector.h>` declares the version 1 C11 ABI (`yukiconnector_c_` prefix).
+`<yukiconnector.hpp>` wraps the C11 entry points in header-only C++17 classes
+and `Result<T>` values under `namespace yukiconnector` with `-fno-exceptions`
+and `-fno-rtti` compatibility.
+
+`yukiconnector_c_abi_version()` returns `1`. `yukiconnector_c_has_feature()`
+queries active compile-time and target capabilities (`FEATURE_LINKER`,
+`FEATURE_PLT`, `FEATURE_IHOOK`, `FEATURE_FORK_COORDINATOR`,
+`FEATURE_OBSERVER_MUX`, `FEATURE_RULE_DRIVER`, `FEATURE_PLT_CLOSURE`,
+`FEATURE_HYBRID_HOOK`).
+
+## Unified error model
+
+Every fallible C operation returns a `yukiconnector_c_status` (`YUKICONNECTOR_C_OK == 0`)
+and optionally populates `yukiconnector_c_error_info`:
+
+- `status`: normalized `yukiconnector_c_status` code.
+- `source`: originating subsystem (`NONE`, `CONNECTOR`, `LINKER`, `PLT`, `IHOOK`).
+- `raw_code`: unmodified error integer from the originating subsystem.
+- `sys_errno`: preserved OS `errno` when reported by `YukiLinker` or `YukiPLT`.
+- `stage`: subsystem failure stage (`yukilinker_c_stage` or `yukiihook_c_install_stage`).
+
+Initialize option and configuration records with `yukiconnector_c_config_init`
+and `yukiconnector_c_error_info_init` so `struct_size` matches the caller's header.
+
+## Runtime and standalone bridges
+
+| Area | C entry points (`yukiconnector_c_*`) | C++17 wrappers (`yukiconnector::*`) |
+| --- | --- | --- |
+| Unified runtime | `create`, `destroy`, `enable_atfork`, `disable_atfork`, `fork_ready`, `prepare_fork`, `after_fork_parent`, `after_fork_child`, `trim_idle_storage` | `Runtime`, `Config`, `trim_idle_storage` |
+| Private loader & lookup | `attach_linker`, `detach_linker`, `borrow_linker`, `is_owning_linker`, `open_private_path`, `open_private_fd`, `close_module`, `resolve_symbol`, `plt_image_from_handle`, `plt_image_from_id` | `Runtime::attach_linker`, `detach_linker`, `open_private_path`, `open_private_fd`, `close_module`, `resolve_symbol`, `plt_image_from_handle`, `plt_image_from_id` |
+| Linker-Ihook provider | `linker_ihook_bind`, `linker_ihook_after_fork_child`, `linker_ihook_unbind` | `LinkerIhookBridge` |
+| PLT rule driver | `rule_driver_create`, `rule_driver_destroy`, `rule_driver_borrow_rules`, `rule_driver_add_rule`, `rule_driver_add_function_rule`, `rule_driver_add_closure_rule`, `rule_driver_remove_rule`, `rule_driver_refresh`, `rule_driver_release_image`, `rule_driver_prune_history`, `rule_driver_track_slot`, `rule_driver_untrack_slot` | `RuleDriver`, `RuleDriverView` |
+| Zero-`.text` PLT bridges | `plt_image_from_view`, `plt_install_closure*`, `plt_closure_load_original`, `plt_uninstall_closure`, `plt_abandon_closure`, `plt_chain_*`, `plt_listener_*` | `PltClosureHook`, `PltChain`, `PltListenerHub` |
+| PLT-first hybrid hook | `hybrid_install`, `hybrid_load_original`, `hybrid_uninstall`, `hybrid_abandon` | `HybridHook` |
+| Zero-shadow-registry inline & symbol forwarding | `inline_install*`, `inline_uninstall`, `inline_chain_*`, `inline_drain_and_check_idle`, `inline_attach`, `inline_detach`, `symbol_install*`, `symbol_chain_add`, `symbol_attach`, `symbol_uninstall` | `inline_*`, `symbol_*`, `Runtime::{hook,chain,attach}_{inline,symbol}*` |
+
+## Zero-shadow-registry forwarding and escape hatches
+
+YukiConnector never duplicates `YukiPLT` or `YukiIhook` handle registries:
+
+- `inline_*` and `symbol_*` forwarding entry points translate options (including
+  automatic `stage` capture into `ErrorInfo` and `OriginalSlot<Fn>*` pre-publication)
+  and return native `yukiihook::Hook`, `ChainNode`, `Listener`, and `SymbolHook`
+  RAII handles directly.
+- `RuleDriver::raw_rules()`, `Runtime::raw_linker()`, and
+  `Runtime::plt_image_from_handle()` expose the underlying C handles so callers
+  can invoke advanced `YukiLinker`, `YukiPLT`, or `YukiIhook` operations without
+  wrapper indirection.
+- Wildcard `RuleDriver::add_closure_rule` (`BASENAME`, `PATH`, `ANY`)
+  automatically shares one `SlotInterceptor` across bindings resolving to the
+  same target address and splits dedicated `SlotInterceptor`s whenever
+  simultaneously live images bind the symbol to distinct provider addresses.

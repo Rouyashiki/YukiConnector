@@ -1,0 +1,89 @@
+# Build and integrate
+
+Use CMake 3.22 or newer, Ninja, and Android NDK `30.0.16248370` (or Clang on
+Linux). Configure a separate build directory for each Android ABI:
+
+```sh
+cmake -S . -B out/arm64 -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-31 \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build out/arm64
+cmake --install out/arm64 --prefix "$PWD/out/install"
+```
+
+All supported Android ABIs can install into the same prefix. Exported targets,
+`android-api.txt`, and `features.cmake` live under
+`lib/cmake/YukiConnector/<abi>/`, while the public headers `yukiconnector.h` and
+`yukiconnector.hpp` install directly under `include/`.
+
+## Build options
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `YUKICONNECTOR_WITH_LINKER` | `AUTO` | Enable `YukiLinker` integration (`AUTO`, `ON`, `OFF`) |
+| `YUKICONNECTOR_WITH_PLT` | `AUTO` | Enable `YukiPLT` integration (`AUTO`, `ON`, `OFF`) |
+| `YUKICONNECTOR_WITH_IHOOK` | `AUTO` | Enable `YukiIhook` integration (`AUTO`, `ON`, `OFF`) |
+| `YUKICONNECTOR_LIBRARY_TYPE` | `STATIC` | `STATIC` archive or `SHARED` DSO (`SHARED` requires `YUKICONNECTOR_WITH_LINKER=OFF`) |
+| `YUKICONNECTOR_BUILD_LINKER_BOOTSTRAP` | `OFF` | Also build `YukiLinker::bootstrap` when building `YukiLinker` from source |
+| `YUKICONNECTOR_LTO` | `OFF` | Enable Full LTO for Release builds (propagated to `YukiPLT`) |
+| `YUKICONNECTOR_STEALTH_EMBED` | `OFF` | Configure static embedded profile for self-unmapping hosts (`PT_TLS == 0`, zero extra `pthread_key_create` / `pthread_atfork`, `LITE` `YukiIhook` default, no stack protector) |
+| `YUKICONNECTOR_IHOOK_PROFILE` | `FULL` (`LITE` when `STEALTH_EMBED=ON`) | `YukiIhook` feature profile (`FULL`, `CORE`, `LITE`) when built from source |
+| `YUKICONNECTOR_ENABLE_RAW_ATFORK` | `ON` (`OFF` when `STEALTH_EMBED=ON`) | Allow `pthread_atfork` registration in native fork mode |
+| `YUKICONNECTOR_SYSTEM_PHDR_ITERATOR` | `""` | Custom `dl_iterate_phdr`-compatible C identifier propagated to `YukiConnector`, `YukiPLT`, and `YukiIhook` |
+| `YUKICONNECTOR_WERROR` | `${PROJECT_IS_TOP_LEVEL}` | Treat compiler warnings as errors |
+
+Component source discovery checks an existing CMake target first, then an
+explicit `YUKICONNECTOR_<COMPONENT>_SOURCE_DIR` cache path,
+`third_party/<component>`, a sibling `../<Component>` checkout, and finally
+`find_package`.
+
+`YUKICONNECTOR_LIBRARY_TYPE=SHARED` rejects `YUKICONNECTOR_ENABLE_LINKER=ON` and
+requires `YukiPLT::yukiplt` and `YukiIhook::yukiihook` to be shared libraries so
+singleton runtime and registry state is never duplicated across DSOs.
+
+## Package consumption
+
+```cmake
+cmake_minimum_required(VERSION 3.22)
+project(MyCore LANGUAGES C CXX)
+find_package(YukiConnector CONFIG REQUIRED)
+add_library(core SHARED core.cpp)
+target_link_libraries(core PRIVATE YukiConnector::yukiconnector)
+```
+
+When cross-compiling with `android.toolchain.cmake`, pass
+`-DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH` so CMake searches host installation
+prefixes alongside the NDK sysroot.
+
+## Source consumption
+
+Core targets that embed runtime translation units directly can include
+`cmake/YukiConnectorSources.cmake` after adding the SDK subdirectory:
+
+```cmake
+add_subdirectory(path/to/YukiConnector sdk)
+include(path/to/YukiConnector/cmake/YukiConnectorSources.cmake)
+target_sources(core PRIVATE ${YUKICONNECTOR_SOURCES})
+target_include_directories(core PRIVATE ${YUKICONNECTOR_INCLUDE_DIRS})
+target_compile_definitions(core PRIVATE ${YUKICONNECTOR_EMBED_DEFINITIONS})
+```
+
+Link `core` against the enabled component targets (`YukiLinker::runtime`,
+`YukiPLT::yukiplt`, `YukiIhook::yukiihook`), `Threads::Threads`, and
+`${CMAKE_DL_LIBS}`.
+
+## Native and consumer hosts
+
+Configure `tests/` as an independent CMake project to build `c_host`, `cpp_host`,
+and the fixture DSOs:
+
+```sh
+cmake -S tests -B out/tests -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake --build out/tests
+ctest --test-dir out/tests --output-on-failure
+```
+
+Configure `tests/consumer/` to test either an installed prefix
+(`-DYUKICONNECTOR_RUNTIME_FORM=package`) or direct source embedding
+(`-DYUKICONNECTOR_RUNTIME_FORM=sources`) for `C` or `CXX` callers.
