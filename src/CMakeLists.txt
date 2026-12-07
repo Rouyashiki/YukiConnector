@@ -106,3 +106,74 @@ endif()
 if(YUKICONNECTOR_ENABLE_IHOOK)
   target_link_libraries(yukiconnector PUBLIC YukiIhook::yukiihook)
 endif()
+
+if(ANDROID)
+  set(_yc_install_libdir "${CMAKE_INSTALL_LIBDIR}/${_yukiconnector_abi}")
+  set(_yc_install_cmakedir "${CMAKE_INSTALL_LIBDIR}/cmake/YukiConnector")
+  set(_yc_export_cmakedir "${_yc_install_cmakedir}/${_yukiconnector_abi}")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/android-api.txt" "${_yukiconnector_api}\n")
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/android-api.txt"
+    DESTINATION "${_yc_export_cmakedir}" COMPONENT production)
+else()
+  set(_yc_install_libdir "${CMAKE_INSTALL_LIBDIR}")
+  set(_yc_install_cmakedir "${CMAKE_INSTALL_LIBDIR}/cmake/YukiConnector")
+  set(_yc_export_cmakedir "${_yc_install_cmakedir}")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/host-arch.txt"
+    "${CMAKE_SIZEOF_VOID_P}\n${CMAKE_SYSTEM_PROCESSOR}\n")
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/host-arch.txt"
+    DESTINATION "${_yc_export_cmakedir}" COMPONENT production)
+endif()
+
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/features.cmake"
+  "set(_YUKICONNECTOR_PKG_HAS_LINKER ${YUKICONNECTOR_ENABLE_LINKER})\n"
+  "set(_YUKICONNECTOR_PKG_HAS_PLT ${YUKICONNECTOR_ENABLE_PLT})\n"
+  "set(_YUKICONNECTOR_PKG_HAS_IHOOK ${YUKICONNECTOR_ENABLE_IHOOK})\n")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/features.cmake"
+  DESTINATION "${_yc_export_cmakedir}" COMPONENT production)
+
+install(TARGETS yukiconnector EXPORT YukiConnectorTargets
+  RUNTIME DESTINATION "${_yc_install_libdir}" COMPONENT production
+  ARCHIVE DESTINATION "${_yc_install_libdir}" COMPONENT production
+  LIBRARY DESTINATION "${_yc_install_libdir}" COMPONENT production)
+install(EXPORT YukiConnectorTargets NAMESPACE YukiConnector::
+  DESTINATION "${_yc_export_cmakedir}" COMPONENT production)
+
+configure_package_config_file(
+  "${PROJECT_SOURCE_DIR}/cmake/YukiConnectorConfig.cmake.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/YukiConnectorConfig.cmake"
+  INSTALL_DESTINATION "${_yc_install_cmakedir}")
+
+set(_yc_ver_compat SameMajorVersion)
+if(PROJECT_VERSION_MAJOR EQUAL 0)
+  set(_yc_ver_compat SameMinorVersion)
+endif()
+write_basic_package_version_file(
+  "${CMAKE_CURRENT_BINARY_DIR}/YukiConnectorBasicVersion.cmake"
+  VERSION ${PROJECT_VERSION}
+  COMPATIBILITY ${_yc_ver_compat}
+  ARCH_INDEPENDENT)
+file(READ "${CMAKE_CURRENT_BINARY_DIR}/YukiConnectorBasicVersion.cmake" YUKICONNECTOR_VERSION_FILE)
+string(FIND "${YUKICONNECTOR_VERSION_FILE}" "# if the installed or the using project don't have"
+       _yc_arch_check)
+if(_yc_arch_check GREATER -1)
+  string(SUBSTRING "${YUKICONNECTOR_VERSION_FILE}" 0 ${_yc_arch_check} YUKICONNECTOR_VERSION_FILE)
+endif()
+configure_file(
+  "${PROJECT_SOURCE_DIR}/cmake/YukiConnectorConfigVersion.cmake.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/YukiConnectorConfigVersion.cmake" @ONLY)
+install(FILES
+  "${CMAKE_CURRENT_BINARY_DIR}/YukiConnectorConfig.cmake"
+  "${CMAKE_CURRENT_BINARY_DIR}/YukiConnectorConfigVersion.cmake"
+  DESTINATION "${_yc_install_cmakedir}" COMPONENT production)
+
+install(FILES
+  "${PROJECT_SOURCE_DIR}/include/yukiconnector.h"
+  "${PROJECT_SOURCE_DIR}/include/yukiconnector.hpp"
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}" COMPONENT production)
+install(FILES "${PROJECT_SOURCE_DIR}/LICENSE"
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/YukiConnector" COMPONENT production)
+if(EXISTS "${PROJECT_SOURCE_DIR}/docs")
+  install(DIRECTORY "${PROJECT_SOURCE_DIR}/docs/"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/YukiConnector" COMPONENT production
+    FILES_MATCHING PATTERN "*.md")
+endif()

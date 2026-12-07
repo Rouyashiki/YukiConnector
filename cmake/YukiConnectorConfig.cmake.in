@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Rouyashiki <https://rouyashiki.org>
+
+@PACKAGE_INIT@
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
+if(ANDROID)
+  if(CMAKE_ANDROID_ARCH_ABI)
+    set(_yc_abi "${CMAKE_ANDROID_ARCH_ABI}")
+  else()
+    set(_yc_abi "${ANDROID_ABI}")
+  endif()
+  if(NOT _yc_abi)
+    set(YukiConnector_FOUND FALSE)
+    set(YukiConnector_NOT_FOUND_MESSAGE
+      "YukiConnector needs an Android toolchain (CMAKE_ANDROID_ARCH_ABI and ANDROID_ABI are empty)")
+    unset(_yc_abi)
+    return()
+  endif()
+  set(_yc_targets_dir "${CMAKE_CURRENT_LIST_DIR}/${_yc_abi}")
+  if(NOT EXISTS "${_yc_targets_dir}/YukiConnectorTargets.cmake")
+    set(YukiConnector_FOUND FALSE)
+    set(YukiConnector_NOT_FOUND_MESSAGE "YukiConnector is not installed for ${_yc_abi}")
+    unset(_yc_abi)
+    unset(_yc_targets_dir)
+    return()
+  endif()
+  set(_yc_pkg_hints
+    "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/${_yc_abi}/cmake"
+    "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/cmake")
+else()
+  set(_yc_targets_dir "${CMAKE_CURRENT_LIST_DIR}")
+  if(NOT EXISTS "${_yc_targets_dir}/YukiConnectorTargets.cmake")
+    set(YukiConnector_FOUND FALSE)
+    set(YukiConnector_NOT_FOUND_MESSAGE
+      "YukiConnector is installed for Android ABIs only; no non-Android YukiConnectorTargets.cmake found")
+    unset(_yc_targets_dir)
+    return()
+  endif()
+  set(_yc_pkg_hints "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/cmake")
+endif()
+
+if(EXISTS "${_yc_targets_dir}/features.cmake")
+  include("${_yc_targets_dir}/features.cmake")
+endif()
+
+if(_YUKICONNECTOR_PKG_HAS_LINKER AND NOT TARGET YukiLinker::runtime)
+  find_dependency(YukiLinker 1 CONFIG HINTS ${_yc_pkg_hints} CMAKE_FIND_ROOT_PATH_BOTH)
+endif()
+if(_YUKICONNECTOR_PKG_HAS_PLT AND NOT TARGET YukiPLT::yukiplt)
+  if(ANDROID AND
+     EXISTS "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/${_yc_abi}/cmake/YukiPLT/YukiPLTConfig.cmake")
+    find_dependency(YukiPLT CONFIG
+      PATHS "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/${_yc_abi}/cmake/YukiPLT"
+      NO_DEFAULT_PATH)
+  else()
+    find_dependency(YukiPLT CONFIG HINTS ${_yc_pkg_hints} CMAKE_FIND_ROOT_PATH_BOTH)
+  endif()
+endif()
+if(_YUKICONNECTOR_PKG_HAS_IHOOK AND NOT TARGET YukiIhook::yukiihook)
+  find_dependency(YukiIhook CONFIG HINTS ${_yc_pkg_hints} CMAKE_FIND_ROOT_PATH_BOTH)
+endif()
+
+include("${_yc_targets_dir}/YukiConnectorTargets.cmake")
+
+get_property(_yc_enabled_langs GLOBAL PROPERTY ENABLED_LANGUAGES)
+if("CXX" IN_LIST _yc_enabled_langs AND TARGET YukiConnector::yukiconnector)
+  set_property(TARGET YukiConnector::yukiconnector APPEND PROPERTY INTERFACE_COMPILE_FEATURES cxx_std_17)
+endif()
+
+unset(_yc_abi)
+unset(_yc_targets_dir)
+unset(_yc_pkg_hints)
+unset(_yc_enabled_langs)
+unset(_YUKICONNECTOR_PKG_HAS_LINKER)
+unset(_YUKICONNECTOR_PKG_HAS_PLT)
+unset(_YUKICONNECTOR_PKG_HAS_IHOOK)
+
+check_required_components(YukiConnector)
