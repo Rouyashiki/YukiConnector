@@ -54,7 +54,7 @@ void* fn_to_void(Fn fn) noexcept {
 
 #if !defined(YUKICONNECTOR_TEST_SHARED)
 
-#if YUKICONNECTOR_HAS_PLT || YUKICONNECTOR_HAS_LINKER
+#if YUKICONNECTOR_HAS_PLT
 void* open_fixture_dso(const char* base_name, const char* explicit_path = nullptr) {
   if (explicit_path != nullptr && explicit_path[0] != '\0') {
     if (void* h = dlopen(explicit_path, RTLD_NOW)) return h;

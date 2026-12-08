@@ -164,7 +164,8 @@ static int run_c_host_checks(void) {
   }
 
   {
-    if (!yukiconnector_c_has_feature(YUKICONNECTOR_C_FEATURE_RULE_DRIVER)) {
+    if (yukiconnector_c_has_feature(YUKICONNECTOR_C_FEATURE_PLT) &&
+        !yukiconnector_c_has_feature(YUKICONNECTOR_C_FEATURE_RULE_DRIVER)) {
       yukiconnector_c_config rule_cfg;
       yukiconnector_c_config_init(&rule_cfg);
       rule_cfg.flags = YUKICONNECTOR_C_MANAGE_PLT_RULES | YUKICONNECTOR_C_NO_OWNED_LINKER;
