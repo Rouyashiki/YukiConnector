@@ -3,7 +3,7 @@
 
 #include "internal.hpp"
 
-#if YUKICONNECTOR_HAS_PLT
+#if YUKICONNECTOR_HAS_PLT && YUKICONNECTOR_ENABLE_PLT_RULES
 
 #include <new>
 
@@ -92,6 +92,21 @@ struct yukiconnector_c_rule_driver {
 };
 
 namespace yukiconnector::internal {
+
+void rule_driver_set_mux_attached(yukiconnector_c_rule_driver* drv, bool attached) noexcept;
+void rule_driver_reset_after_fork_child(yukiconnector_c_rule_driver* drv) noexcept;
+void rule_driver_on_private_pre_init(yukiconnector_c_rule_driver* drv, uintptr_t load_bias,
+                                     const void* phdrs, size_t phnum, uint64_t instance_token,
+                                     const char* origin) noexcept;
+[[nodiscard]] int32_t rule_driver_check_private_pre_unmap(yukiconnector_c_rule_driver* drv,
+                                                          uint64_t instance_token) noexcept;
+[[nodiscard]] int32_t rule_driver_on_private_pre_unmap(yukiconnector_c_rule_driver* drv,
+                                                       uintptr_t load_bias, const void* phdrs,
+                                                       size_t phnum,
+                                                       uint64_t instance_token) noexcept;
+void rule_driver_on_private_retired(yukiconnector_c_rule_driver* drv, uintptr_t load_bias,
+                                    const void* phdrs, size_t phnum,
+                                    uint64_t instance_token) noexcept;
 
 namespace {
 
@@ -1547,6 +1562,122 @@ extern "C" int32_t yukiconnector_c_rule_driver_add_closure_rule(
 }
 #undef YC_OBSERVER_DETACHING
 #endif  // YUKICONNECTOR_HAS_IHOOK
+
+namespace yukiconnector::internal {
+
+namespace {
+
+constexpr RuleDriverRuntimeOps kRuleDriverRuntimeOps = {
+    yukiconnector_c_rule_driver_destroy,
+    yukiconnector_c_rule_driver_borrow_rules,
+    yukiconnector_c_rule_driver_borrow_rules_const,
+    rule_driver_set_mux_attached,
+    rule_driver_reset_after_fork_child,
+    rule_driver_on_private_pre_init,
+    rule_driver_check_private_pre_unmap,
+    rule_driver_on_private_pre_unmap,
+    rule_driver_on_private_retired,
+};
+
+}  // namespace
+
+int32_t create_managed_rule_driver(yukiconnector_c_rule_driver** out_drv,
+                                   const RuleDriverRuntimeOps** out_ops,
+                                   yukiconnector_c_error_info* out_err) noexcept {
+  if (out_drv == nullptr || out_ops == nullptr) {
+    return set_connector_error(out_err, YUKICONNECTOR_C_NULL_POINTER);
+  }
+  *out_ops = nullptr;
+  const int32_t rc = yukiconnector_c_rule_driver_create(out_drv, out_err);
+  if (rc == YUKICONNECTOR_C_OK) {
+    *out_ops = &kRuleDriverRuntimeOps;
+  }
+  return rc;
+}
+
+}  // namespace yukiconnector::internal
+
+#elif YUKICONNECTOR_HAS_PLT
+
+extern "C" int32_t yukiconnector_c_rule_driver_create(
+    yukiconnector_c_rule_driver** out_drv, yukiconnector_c_error_info* out_err) noexcept {
+  if (out_drv != nullptr) *out_drv = nullptr;
+  return yukiconnector::internal::set_connector_error(out_err, YUKICONNECTOR_C_FEATURE_DISABLED);
+}
+
+extern "C" int32_t yukiconnector_c_rule_driver_destroy(
+    yukiconnector_c_rule_driver*, yukiconnector_c_error_info* out_err) noexcept {
+  return yukiconnector::internal::set_connector_error(out_err, YUKICONNECTOR_C_FEATURE_DISABLED);
+}
+
+extern "C" yukiplt_c_rules* yukiconnector_c_rule_driver_borrow_rules(
+    yukiconnector_c_rule_driver*) noexcept {
+  return nullptr;
+}
+
+extern "C" const yukiplt_c_rules* yukiconnector_c_rule_driver_borrow_rules_const(
+    const yukiconnector_c_rule_driver*) noexcept {
+  return nullptr;
+}
+
+extern "C" int32_t yukiconnector_c_rule_driver_add_rule(
+    yukiconnector_c_rule_driver*, const yukiplt_c_image_selector*, const yukiplt_c_selector*, void*,
+    void**, size_t, uint64_t* out_rule_id, yukiconnector_c_error_info* out_err) noexcept {
+  if (out_rule_id != nullptr) *out_rule_id = 0ULL;
+  return yukiconnector::internal::set_connector_error(out_err, YUKICONNECTOR_C_FEATURE_DISABLED);
+}
+
+extern "C" int32_t yukiconnector_c_rule_driver_add_function_rule(
+    yukiconnector_c_rule_driver*, const yukiplt_c_image_selector*,
+    const yukiplt_c_function_selector*, void*, void**, size_t, uint64_t* out_rule_id,
+    yukiconnector_c_error_info* out_err) noexcept {
+  if (out_rule_id != nullptr) *out_rule_id = 0ULL;
+  return yukiconnector::internal::set_connector_error(out_err, YUKICONNECTOR_C_FEATURE_DISABLED);
+}
+
+extern "C" int32_t yukiconnector_c_rule_driver_remove_rule(
+    yukiconnector_c_rule_driver*, uint64_t, yukiconnector_c_error_info* out_err) noexcept {
+  return yukiconnector::internal::set_connector_error(out_err, YUKICONNECTOR_C_FEATURE_DISABLED);
+}
+
+extern "C" int32_t yukiconnector_c_rule_driver_refresh(
+    yukiconnector_c_rule_driver*, yukiconnector_c_error_info* out_err) noexcept {
+  return yukiconnector::internal::set_connector_error(out_err, YUKICONNECTOR_C_FEATURE_DISABLED);
+}
+
+extern "C" int32_t yukiconnector_c_rule_driver_release_image(
+    yukiconnector_c_rule_driver*, const yukiplt_c_image*,
+    yukiconnector_c_error_info* out_err) noexcept {
+  return yukiconnector::internal::set_connector_error(out_err, YUKICONNECTOR_C_FEATURE_DISABLED);
+}
+
+extern "C" int32_t yukiconnector_c_rule_driver_prune_history(
+    yukiconnector_c_rule_driver*, size_t* out_pruned,
+    yukiconnector_c_error_info* out_err) noexcept {
+  if (out_pruned != nullptr) *out_pruned = 0U;
+  return yukiconnector::internal::set_connector_error(out_err, YUKICONNECTOR_C_FEATURE_DISABLED);
+}
+
+#if YUKICONNECTOR_HAS_IHOOK
+extern "C" int32_t yukiconnector_c_rule_driver_track_slot(yukiconnector_c_rule_driver*,
+                                                          const yukiihook_c_slot_interceptor*,
+                                                          uint64_t) noexcept {
+  return YUKICONNECTOR_C_FEATURE_DISABLED;
+}
+
+extern "C" int32_t yukiconnector_c_rule_driver_untrack_slot(
+    yukiconnector_c_rule_driver*, const yukiihook_c_slot_interceptor*) noexcept {
+  return YUKICONNECTOR_C_FEATURE_DISABLED;
+}
+
+extern "C" int32_t yukiconnector_c_rule_driver_add_closure_rule(
+    yukiconnector_c_rule_driver*, const yukiplt_c_image_selector*,
+    const yukiplt_c_function_selector*, void*, void*, uint32_t, size_t, uint64_t* out_rule_id,
+    yukiconnector_c_error_info* out_err) noexcept {
+  if (out_rule_id != nullptr) *out_rule_id = 0ULL;
+  return yukiconnector::internal::set_connector_error(out_err, YUKICONNECTOR_C_FEATURE_DISABLED);
+}
+#endif
 
 #else
 

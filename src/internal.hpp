@@ -22,6 +22,10 @@
 #define YUKICONNECTOR_ENABLE_RAW_ATFORK 1
 #endif
 
+#if !defined(YUKICONNECTOR_ENABLE_PLT_RULES)
+#define YUKICONNECTOR_ENABLE_PLT_RULES 1
+#endif
+
 #if defined(YUKICONNECTOR_SYSTEM_PHDR_ITERATOR)
 extern "C" int YUKICONNECTOR_SYSTEM_PHDR_ITERATOR(int (*)(struct dl_phdr_info*, size_t, void*),
                                                   void*);
@@ -510,20 +514,30 @@ void fill_ihook_image_provider(LinkerProviderCore* core,
 #endif
 
 #if YUKICONNECTOR_HAS_PLT
-void rule_driver_set_mux_attached(yukiconnector_c_rule_driver* drv, bool attached) noexcept;
-void rule_driver_reset_after_fork_child(yukiconnector_c_rule_driver* drv) noexcept;
-void rule_driver_on_private_pre_init(yukiconnector_c_rule_driver* drv, uintptr_t load_bias,
-                                     const void* phdrs, size_t phnum, uint64_t instance_token,
-                                     const char* origin) noexcept;
-[[nodiscard]] int32_t rule_driver_check_private_pre_unmap(yukiconnector_c_rule_driver* drv,
-                                                          uint64_t instance_token) noexcept;
-[[nodiscard]] int32_t rule_driver_on_private_pre_unmap(yukiconnector_c_rule_driver* drv,
-                                                       uintptr_t load_bias, const void* phdrs,
-                                                       size_t phnum,
-                                                       uint64_t instance_token) noexcept;
-void rule_driver_on_private_retired(yukiconnector_c_rule_driver* drv, uintptr_t load_bias,
-                                    const void* phdrs, size_t phnum,
-                                    uint64_t instance_token) noexcept;
+struct RuleDriverRuntimeOps {
+  int32_t (*destroy)(yukiconnector_c_rule_driver* drv,
+                     yukiconnector_c_error_info* out_err) noexcept;
+  yukiplt_c_rules* (*borrow_rules)(yukiconnector_c_rule_driver* drv) noexcept;
+  const yukiplt_c_rules* (*borrow_rules_const)(const yukiconnector_c_rule_driver* drv) noexcept;
+  void (*set_mux_attached)(yukiconnector_c_rule_driver* drv, bool attached) noexcept;
+  void (*reset_after_fork_child)(yukiconnector_c_rule_driver* drv) noexcept;
+  void (*on_private_pre_init)(yukiconnector_c_rule_driver* drv, uintptr_t load_bias,
+                              const void* phdrs, size_t phnum, uint64_t instance_token,
+                              const char* origin) noexcept;
+  int32_t (*check_private_pre_unmap)(yukiconnector_c_rule_driver* drv,
+                                     uint64_t instance_token) noexcept;
+  int32_t (*on_private_pre_unmap)(yukiconnector_c_rule_driver* drv, uintptr_t load_bias,
+                                  const void* phdrs, size_t phnum,
+                                  uint64_t instance_token) noexcept;
+  void (*on_private_retired)(yukiconnector_c_rule_driver* drv, uintptr_t load_bias,
+                             const void* phdrs, size_t phnum, uint64_t instance_token) noexcept;
+};
+
+#if YUKICONNECTOR_ENABLE_PLT_RULES
+[[nodiscard]] int32_t create_managed_rule_driver(yukiconnector_c_rule_driver** out_drv,
+                                                 const RuleDriverRuntimeOps** out_ops,
+                                                 yukiconnector_c_error_info* out_err) noexcept;
+#endif
 #endif
 
 }  // namespace yukiconnector::internal

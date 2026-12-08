@@ -93,6 +93,10 @@ _yukiconnector_resolve_tri_option(
 _yukiconnector_resolve_tri_option(
   YUKICONNECTOR_WITH_IHOOK _yc_ihook_eligible "${_yc_ihook_reason}" YUKICONNECTOR_ENABLE_IHOOK)
 
+set(_YUKICONNECTOR_RESOLVED_ENABLE_LINKER "${YUKICONNECTOR_ENABLE_LINKER}" CACHE INTERNAL "")
+set(_YUKICONNECTOR_RESOLVED_ENABLE_PLT "${YUKICONNECTOR_ENABLE_PLT}" CACHE INTERNAL "")
+set(_YUKICONNECTOR_RESOLVED_ENABLE_IHOOK "${YUKICONNECTOR_ENABLE_IHOOK}" CACHE INTERNAL "")
+
 if(NOT YUKICONNECTOR_ENABLE_LINKER AND NOT YUKICONNECTOR_ENABLE_PLT AND NOT YUKICONNECTOR_ENABLE_IHOOK)
   message(FATAL_ERROR "YukiConnector requires at least one enabled backend component")
 endif()
@@ -103,6 +107,16 @@ if(YUKICONNECTOR_LIBRARY_TYPE STREQUAL "SHARED" AND YUKICONNECTOR_ENABLE_LINKER)
     "YukiLinker::runtime uses hidden DSO-local symbols and single-Core ownership, which would "
     "duplicate state across libyukiconnector.so and consumers. Use YUKICONNECTOR_LIBRARY_TYPE=STATIC "
     "when YukiLinker is enabled, or set YUKICONNECTOR_WITH_LINKER=OFF for SHARED PLT/Ihook builds.")
+endif()
+
+set(_yc_lto_flag "-flto=full")
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  set(_yc_lto_flag "-flto")
+endif()
+string(TOUPPER "${CMAKE_BUILD_TYPE}" _yc_cfg_upper)
+set(_yc_single_lto_active OFF)
+if(NOT CMAKE_CONFIGURATION_TYPES AND _yc_cfg_upper MATCHES "^(RELEASE|MINSIZEREL)$")
+  set(_yc_single_lto_active ON)
 endif()
 
 # 1. YukiLinker
@@ -118,6 +132,25 @@ if(YUKICONNECTOR_ENABLE_LINKER)
       set(YUKILINKER_BUILD_BOOTSTRAP "${YUKICONNECTOR_BUILD_LINKER_BOOTSTRAP}" CACHE BOOL
         "Build YukiLinker bootstrap loader" FORCE)
       add_subdirectory("${_yc_linker_dir}" "${CMAKE_CURRENT_BINARY_DIR}/deps/yukilinker")
+      if(YUKICONNECTOR_STEALTH_EMBED AND TARGET yukilinker_runtime)
+        target_compile_options(yukilinker_runtime PRIVATE
+          "$<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>,$<COMPILE_LANG_AND_ID:CXX,Clang>>:-Oz>"
+          "$<$<NOT:$<CONFIG:Debug>>:-g0>")
+      endif()
+      if(YUKICONNECTOR_LTO AND TARGET yukilinker_runtime)
+        if(CMAKE_CONFIGURATION_TYPES)
+          target_compile_options(yukilinker_runtime PRIVATE
+            "$<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>,$<COMPILE_LANGUAGE:C,CXX>>:${_yc_lto_flag}>")
+          target_link_options(yukilinker_runtime INTERFACE
+            "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:${_yc_lto_flag}>")
+        elseif(_yc_single_lto_active)
+          target_compile_options(yukilinker_runtime PRIVATE
+            "$<$<COMPILE_LANGUAGE:C,CXX>:${_yc_lto_flag}>")
+          target_link_options(yukilinker_runtime INTERFACE
+            "$<BUILD_INTERFACE:${_yc_lto_flag}>"
+            "$<INSTALL_INTERFACE:${_yc_lto_flag}>")
+        endif()
+      endif()
     endif()
     if(NOT TARGET YukiLinker::runtime)
       message(FATAL_ERROR
@@ -139,7 +172,7 @@ if(YUKICONNECTOR_ENABLE_PLT)
       find_package(YukiPLT CONFIG QUIET)
     else()
       set(YUKIPLT_LIBRARY_TYPE "${YUKICONNECTOR_LIBRARY_TYPE}" CACHE STRING "YukiPLT library type" FORCE)
-      set(YUKIPLT_LTO "${YUKICONNECTOR_LTO}" CACHE BOOL "Enable Full LTO for YukiPLT" FORCE)
+      set(YUKIPLT_LTO OFF CACHE BOOL "Enable Full LTO for YukiPLT" FORCE)
       if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         set(YUKIPLT_RELEASE_OPTIMIZATION "Oz" CACHE STRING "Release optimization" FORCE)
       endif()
@@ -153,6 +186,31 @@ if(YUKICONNECTOR_ENABLE_PLT)
       else()
         add_subdirectory("${_yc_plt_dir}" "${CMAKE_CURRENT_BINARY_DIR}/deps/yukiplt")
       endif()
+      if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        target_compile_options(yukiplt PRIVATE
+          "$<$<AND:$<CONFIG:MinSizeRel>,$<COMPILE_LANGUAGE:CXX>>:-Oz>")
+      endif()
+      if(YUKICONNECTOR_LTO)
+        if(CMAKE_CONFIGURATION_TYPES)
+          target_compile_options(yukiplt PRIVATE
+            "$<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>,$<COMPILE_LANGUAGE:C,CXX>>:${_yc_lto_flag}>")
+          target_link_options(yukiplt PRIVATE
+            "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:${_yc_lto_flag}>")
+          if(YUKICONNECTOR_LIBRARY_TYPE STREQUAL "STATIC")
+            target_link_options(yukiplt INTERFACE
+              "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:${_yc_lto_flag}>")
+          endif()
+        elseif(_yc_single_lto_active)
+          target_compile_options(yukiplt PRIVATE
+            "$<$<COMPILE_LANGUAGE:C,CXX>:${_yc_lto_flag}>")
+          target_link_options(yukiplt PRIVATE "${_yc_lto_flag}")
+          if(YUKICONNECTOR_LIBRARY_TYPE STREQUAL "STATIC")
+            target_link_options(yukiplt INTERFACE
+              "$<BUILD_INTERFACE:${_yc_lto_flag}>"
+              "$<INSTALL_INTERFACE:${_yc_lto_flag}>")
+          endif()
+        endif()
+      endif()
       if(NOT "${YUKICONNECTOR_SYSTEM_PHDR_ITERATOR}" STREQUAL "")
         target_compile_definitions(yukiplt PRIVATE
           "YUKIPLT_SYSTEM_PHDR_ITERATOR=${YUKICONNECTOR_SYSTEM_PHDR_ITERATOR}")
@@ -162,8 +220,8 @@ if(YUKICONNECTOR_ENABLE_PLT)
           -fexceptions
           -fno-stack-protector
           "$<$<COMPILE_LANG_AND_ID:CXX,Clang>:-fno-c++-static-destructors>"
-          -ffunction-sections
-          -fdata-sections)
+          "$<$<NOT:$<CONFIG:Debug>>:-ffunction-sections>"
+          "$<$<NOT:$<CONFIG:Debug>>:-fdata-sections>")
       endif()
     endif()
     if(NOT TARGET YukiPLT::yukiplt)
@@ -192,6 +250,7 @@ if(YUKICONNECTOR_ENABLE_IHOOK)
     else()
       set(YUKIIHOOK_LIBRARY_TYPE "${YUKICONNECTOR_LIBRARY_TYPE}" CACHE STRING "YukiIhook library type" FORCE)
       set(YUKIIHOOK_PROFILE "${YUKICONNECTOR_IHOOK_PROFILE}" CACHE STRING "YukiIhook feature profile" FORCE)
+      set(YUKIIHOOK_LTO "${YUKICONNECTOR_LTO}" CACHE BOOL "Enable Full LTO for YukiIhook" FORCE)
       if(YUKICONNECTOR_STEALTH_EMBED)
         set(YUKIIHOOK_ENABLE_SIG_GUARD OFF CACHE BOOL
           "Enable SIGSEGV/SIGBUS/SIGILL fault guard handlers" FORCE)
@@ -210,13 +269,12 @@ if(YUKICONNECTOR_ENABLE_IHOOK)
       add_subdirectory("${_yc_ihook_dir}" "${CMAKE_CURRENT_BINARY_DIR}/deps/yukiihook")
       if(YUKICONNECTOR_STEALTH_EMBED)
         target_compile_options(yukiihook PRIVATE
-          -Os
           -fno-exceptions
           -fno-rtti
           -fno-stack-protector
           "$<$<COMPILE_LANG_AND_ID:CXX,Clang>:-fno-c++-static-destructors>"
-          -ffunction-sections
-          -fdata-sections)
+          "$<$<NOT:$<CONFIG:Debug>>:-ffunction-sections>"
+          "$<$<NOT:$<CONFIG:Debug>>:-fdata-sections>")
       endif()
     endif()
     if(NOT TARGET YukiIhook::yukiihook)
@@ -233,3 +291,7 @@ if(YUKICONNECTOR_ENABLE_IHOOK)
     endif()
   endif()
 endif()
+
+unset(_yc_cfg_upper)
+unset(_yc_single_lto_active)
+unset(_yc_lto_flag)

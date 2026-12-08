@@ -1159,10 +1159,14 @@ int run_cpp_host_checks(const char* explicit_path) {
 
   // Fork-isolated tests run before parent touches YukiIhook or YukiLinker singletons.
 #if YUKICONNECTOR_HAS_IHOOK
-  test_dispatcher_timeout_inheritance_in_child();
+  if (yukiihook::has_feature(yukiihook::Feature::kSymbolResolver)) {
+    test_dispatcher_timeout_inheritance_in_child();
+  }
 #endif
 #if YUKICONNECTOR_HAS_LINKER
-  test_owning_linker_busy_shutdown_in_child(explicit_path);
+  if (yukiconnector::has_feature(yukiconnector::Feature::kRuleDriver)) {
+    test_owning_linker_busy_shutdown_in_child(explicit_path);
+  }
 #endif
 
 #if YUKICONNECTOR_HAS_IHOOK
@@ -1182,7 +1186,9 @@ int run_cpp_host_checks(const char* explicit_path) {
 #endif
 
 #if YUKICONNECTOR_HAS_PLT
-  test_runtime_rules_and_slot_bridges();
+  if (yukiconnector::has_feature(yukiconnector::Feature::kRuleDriver)) {
+    test_runtime_rules_and_slot_bridges();
+  }
 #endif
 
 #if YUKICONNECTOR_HAS_LINKER
@@ -1190,11 +1196,16 @@ int run_cpp_host_checks(const char* explicit_path) {
   yukilinker_c_runtime* raw_linker = yukilinker_c_runtime_create(&svc);
   TEST_CHECK(raw_linker != nullptr);
 
-  test_linker_plt_mux_and_fork(raw_linker, explicit_path);
+  if (yukiconnector::has_feature(yukiconnector::Feature::kRuleDriver)) {
+    test_linker_plt_mux_and_fork(raw_linker, explicit_path);
 #if YUKICONNECTOR_HAS_PLT && YUKICONNECTOR_HAS_IHOOK && YUKIIHOOK_ARCH_SUPPORTED
-  test_three_way_fanout_and_two_phase_veto(raw_linker, explicit_path);
-  test_heterogeneous_multi_image_closure_rule_splitting(raw_linker, explicit_path);
+    if (yukiihook::has_feature(yukiihook::Feature::kSymbolHook) &&
+        yukiihook::has_feature(yukiihook::Feature::kSlotInterceptor)) {
+      test_three_way_fanout_and_two_phase_veto(raw_linker, explicit_path);
+      test_heterogeneous_multi_image_closure_rule_splitting(raw_linker, explicit_path);
+    }
 #endif
+  }
 
   TEST_CHECK(yukilinker_c_runtime_destroy(raw_linker) == 1U);
 #endif

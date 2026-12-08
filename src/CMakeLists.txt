@@ -40,10 +40,10 @@ target_compile_options(yukiconnector PRIVATE
   -funwind-tables
   "-ffile-prefix-map=${PROJECT_SOURCE_DIR}=/yukiconnector"
   "-ffile-prefix-map=${PROJECT_BINARY_DIR}=/yukiconnector/build"
-  "$<$<CONFIG:Release>:-ffunction-sections>"
-  "$<$<CONFIG:Release>:-fdata-sections>"
-  "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANG_AND_ID:CXX,Clang>>:-Oz>"
-  "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANG_AND_ID:CXX,GNU>>:-Os>")
+  "$<$<NOT:$<CONFIG:Debug>>:-ffunction-sections>"
+  "$<$<NOT:$<CONFIG:Debug>>:-fdata-sections>"
+  "$<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>,$<COMPILE_LANG_AND_ID:CXX,Clang>>:-Oz>"
+  "$<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>,$<COMPILE_LANG_AND_ID:CXX,GNU>>:-Os>")
 if(CMAKE_ANDROID_NDK)
   target_compile_options(yukiconnector PRIVATE "-ffile-prefix-map=${CMAKE_ANDROID_NDK}=/ndk")
 endif()
@@ -52,27 +52,70 @@ if(YUKICONNECTOR_TARGET_IS_ARM64 AND YUKICONNECTOR_HAS_BRANCH_PROTECTION)
   target_compile_options(yukiconnector PRIVATE -mbranch-protection=standard)
 endif()
 
+include(CheckLinkerFlag)
+if(NOT DEFINED YUKICONNECTOR_HAS_ICF_SAFE)
+  check_linker_flag(CXX "-Wl,--icf=safe" YUKICONNECTOR_HAS_ICF_SAFE)
+endif()
+
 if(YUKICONNECTOR_STEALTH_EMBED)
   target_compile_options(yukiconnector PRIVATE
-    -Os
     -fno-stack-protector
-    "$<$<COMPILE_LANG_AND_ID:CXX,Clang>:-fno-c++-static-destructors>"
-    -ffunction-sections
-    -fdata-sections)
+    "$<$<COMPILE_LANG_AND_ID:CXX,Clang>:-fno-c++-static-destructors>")
+  # Keep unwind coverage on runtime.cpp (ObserverMux and fork dispatcher callbacks) while omitting
+  # unwind tables on non-Debug leaf bridge units.
+  set(_yc_no_unwind_sources
+    "${PROJECT_SOURCE_DIR}/src/tracked_images.cpp"
+    "${PROJECT_SOURCE_DIR}/src/linker_plt.cpp"
+    "${PROJECT_SOURCE_DIR}/src/linker_ihook.cpp"
+    "${PROJECT_SOURCE_DIR}/src/plt_ihook.cpp"
+    "${PROJECT_SOURCE_DIR}/src/ihook_api.cpp")
+  set_source_files_properties(${_yc_no_unwind_sources} PROPERTIES
+    COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:-fno-unwind-tables>;$<$<NOT:$<CONFIG:Debug>>:-fno-asynchronous-unwind-tables>")
+  unset(_yc_no_unwind_sources)
 endif()
 
 if(YUKICONNECTOR_LTO)
-  target_compile_options(yukiconnector PRIVATE "$<$<CONFIG:Release>:-flto=full>")
-  target_link_options(yukiconnector PRIVATE "$<$<CONFIG:Release>:-flto=full>")
-  if(YUKICONNECTOR_LIBRARY_TYPE STREQUAL "STATIC")
-    target_link_options(yukiconnector INTERFACE "$<$<CONFIG:Release>:-flto=full>")
+  set(_yc_src_lto_flag "-flto=full")
+  if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    set(_yc_src_lto_flag "-flto")
   endif()
+  string(TOUPPER "${CMAKE_BUILD_TYPE}" _yc_src_cfg_upper)
+  if(CMAKE_CONFIGURATION_TYPES)
+    target_compile_options(yukiconnector PRIVATE
+      "$<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>,$<COMPILE_LANGUAGE:C,CXX>>:${_yc_src_lto_flag}>")
+    target_link_options(yukiconnector PRIVATE
+      "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:${_yc_src_lto_flag}>")
+    if(YUKICONNECTOR_LIBRARY_TYPE STREQUAL "STATIC")
+      target_link_options(yukiconnector INTERFACE
+        "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:${_yc_src_lto_flag}>")
+      if(YUKICONNECTOR_HAS_ICF_SAFE)
+        target_link_options(yukiconnector INTERFACE
+          "$<BUILD_INTERFACE:$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:-Wl,--icf=safe>>")
+      endif()
+    endif()
+  elseif(_yc_src_cfg_upper MATCHES "^(RELEASE|MINSIZEREL)$")
+    target_compile_options(yukiconnector PRIVATE
+      "$<$<COMPILE_LANGUAGE:C,CXX>:${_yc_src_lto_flag}>")
+    target_link_options(yukiconnector PRIVATE "${_yc_src_lto_flag}")
+    if(YUKICONNECTOR_LIBRARY_TYPE STREQUAL "STATIC")
+      target_link_options(yukiconnector INTERFACE
+        "$<BUILD_INTERFACE:${_yc_src_lto_flag}>"
+        "$<INSTALL_INTERFACE:${_yc_src_lto_flag}>")
+      if(YUKICONNECTOR_HAS_ICF_SAFE)
+        target_link_options(yukiconnector INTERFACE
+          "$<BUILD_INTERFACE:-Wl,--icf=safe>")
+      endif()
+    endif()
+  endif()
+  unset(_yc_src_cfg_upper)
+  unset(_yc_src_lto_flag)
 endif()
 
 target_compile_definitions(yukiconnector
   PRIVATE
     "$<$<PLATFORM_ID:Linux>:_GNU_SOURCE=1>"
     "YUKICONNECTOR_ENABLE_RAW_ATFORK=$<BOOL:${YUKICONNECTOR_ENABLE_RAW_ATFORK}>"
+    "YUKICONNECTOR_ENABLE_PLT_RULES=$<BOOL:${YUKICONNECTOR_ENABLE_PLT_RULES}>"
   PUBLIC
     "YUKICONNECTOR_HAS_LINKER=$<BOOL:${YUKICONNECTOR_ENABLE_LINKER}>"
     "YUKICONNECTOR_HAS_PLT=$<BOOL:${YUKICONNECTOR_ENABLE_PLT}>"
@@ -93,7 +136,8 @@ else()
     "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/yukiconnector.map"
     -Wl,--exclude-libs,ALL
     -Wl,-Bsymbolic-functions
-    "$<$<CONFIG:Release>:-Wl,--gc-sections>")
+    "$<$<NOT:$<CONFIG:Debug>>:-Wl,--gc-sections>"
+    "$<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>,$<BOOL:${YUKICONNECTOR_HAS_ICF_SAFE}>>:-Wl,--icf=safe>")
 endif()
 
 target_link_libraries(yukiconnector PRIVATE Threads::Threads ${CMAKE_DL_LIBS})

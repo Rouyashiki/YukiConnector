@@ -35,7 +35,8 @@ if(NOT YUKICONNECTOR_LIBRARY_TYPE MATCHES "^(STATIC|SHARED)$")
   message(FATAL_ERROR "YUKICONNECTOR_LIBRARY_TYPE must be STATIC or SHARED")
 endif()
 
-option(YUKICONNECTOR_LTO "Enable Full LTO for Release builds (propagated to YukiPLT)" OFF)
+option(YUKICONNECTOR_LTO
+  "Enable Full LTO for Release builds (propagated to YukiPLT, YukiIhook, and YukiLinker)" OFF)
 option(YUKICONNECTOR_BUILD_LINKER_BOOTSTRAP "Build YukiLinker stage-one bootstrap DSO" OFF)
 option(YUKICONNECTOR_WERROR "Treat compiler warnings as errors" ${PROJECT_IS_TOP_LEVEL})
 option(YUKICONNECTOR_STEALTH_EMBED
@@ -61,6 +62,14 @@ endif()
 option(YUKICONNECTOR_ENABLE_RAW_ATFORK
   "Allow libc pthread_atfork registration in native fork mode" ${_yc_default_raw_atfork})
 unset(_yc_default_raw_atfork)
+
+set(_yc_default_plt_rules ON)
+if(YUKICONNECTOR_STEALTH_EMBED)
+  set(_yc_default_plt_rules OFF)
+endif()
+option(YUKICONNECTOR_ENABLE_PLT_RULES
+  "Enable managed YukiPLT RuleDriver lifecycle automation" ${_yc_default_plt_rules})
+unset(_yc_default_plt_rules)
 
 set(YUKICONNECTOR_SYSTEM_PHDR_ITERATOR "" CACHE STRING
   "Optional custom dl_iterate_phdr-compatible symbol for system ELF enumeration")

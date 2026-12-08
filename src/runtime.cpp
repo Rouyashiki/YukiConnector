@@ -43,6 +43,7 @@ struct yukiconnector_c_runtime {
 
 #if YUKICONNECTOR_HAS_PLT
   yukiconnector_c_rule_driver* rule_driver = nullptr;
+  const yukiconnector::internal::RuleDriverRuntimeOps* rule_driver_ops = nullptr;
   yukiplt_c_fork_callbacks plt_fork_cbs{};
   int plt_fork_subscribed = 0;
   int plt_atfork_enabled = 0;
@@ -264,12 +265,13 @@ yukilinker_c_host_services make_default_linker_services(yukiconnector_c_runtime*
 
 #if YUKICONNECTOR_HAS_IHOOK
 void push_mux_pre_unmap_frame(yukiconnector_c_runtime* rt, MuxPreUnmapFrame* frame,
-                              const yukilinker_c_image_observer_notice* notice) noexcept {
+                              const yukilinker_c_image_observer_notice* notice,
+                              bool already_notified) noexcept {
   const uint32_t pid = current_pid();
   frame->next = nullptr;
   frame->thread = pthread_self();
   frame->pid = pid;
-  frame->host_notified = false;
+  frame->host_notified = already_notified;
   frame->notice = notice;
   ScopedSpinLock guard(rt->mux_pre_unmap_lock);
   MuxPreUnmapFrame** link = &rt->mux_pre_unmap_head;
@@ -365,10 +367,10 @@ uint32_t mux_observer_notify(void* context,
 #endif
 
 #if YUKICONNECTOR_HAS_PLT
-    if (rt->rule_driver != nullptr) {
-      rule_driver_on_private_pre_init(rt->rule_driver, notice->load_bias, notice->program_headers,
-                                      notice->program_header_count, notice->image.generation,
-                                      notice->origin);
+    if (rt->rule_driver != nullptr && rt->rule_driver_ops != nullptr) {
+      rt->rule_driver_ops->on_private_pre_init(
+          rt->rule_driver, notice->load_bias, notice->program_headers, notice->program_header_count,
+          notice->image.generation, notice->origin);
     }
 #endif
 
@@ -388,8 +390,8 @@ uint32_t mux_observer_notify(void* context,
     tbl.enter_observer(&obs_frame);
 
 #if YUKICONNECTOR_HAS_PLT
-    if (rt->rule_driver != nullptr &&
-        rule_driver_check_private_pre_unmap(rt->rule_driver, notice->image.generation) !=
+    if (rt->rule_driver != nullptr && rt->rule_driver_ops != nullptr &&
+        rt->rule_driver_ops->check_private_pre_unmap(rt->rule_driver, notice->image.generation) !=
             YUKICONNECTOR_C_OK) {
       tbl.leave_observer(&obs_frame);
       return YUKILINKER_C_BUSY;
@@ -411,10 +413,12 @@ uint32_t mux_observer_notify(void* context,
           notice->program_headers, notice->program_header_count, notice->mapping_flags,
           /*closing=*/true, notice->origin);
       MuxPreUnmapFrame mux_frame{};
-      push_mux_pre_unmap_frame(rt, &mux_frame, notice);
+      push_mux_pre_unmap_frame(rt, &mux_frame, notice, host_notified);
       const int32_t ih_rc =
           yukiihook_c_notify_image_event(YUKIIHOOK_C_IMAGE_EVENT_PRE_UNMAP, &view);
-      host_notified = pop_mux_pre_unmap_frame(rt, &mux_frame);
+      if (pop_mux_pre_unmap_frame(rt, &mux_frame)) {
+        host_notified = true;
+      }
       if (ih_rc != YUKIIHOOK_C_SUCCESS && ih_rc != YUKIIHOOK_C_FORK_CHILD_UNAVAILABLE) {
         tbl.leave_observer(&obs_frame);
         return YUKILINKER_C_BUSY;
@@ -429,10 +433,10 @@ uint32_t mux_observer_notify(void* context,
     }
 
 #if YUKICONNECTOR_HAS_PLT
-    if (rt->rule_driver != nullptr &&
-        rule_driver_on_private_pre_unmap(rt->rule_driver, notice->load_bias,
-                                         notice->program_headers, notice->program_header_count,
-                                         notice->image.generation) != YUKICONNECTOR_C_OK) {
+    if (rt->rule_driver != nullptr && rt->rule_driver_ops != nullptr &&
+        rt->rule_driver_ops->on_private_pre_unmap(
+            rt->rule_driver, notice->load_bias, notice->program_headers,
+            notice->program_header_count, notice->image.generation) != YUKICONNECTOR_C_OK) {
       tbl.leave_observer(&obs_frame);
       return YUKILINKER_C_BUSY;
     }
@@ -471,8 +475,8 @@ uint32_t mux_observer_notify(void* context,
 #endif
 
 #if YUKICONNECTOR_HAS_PLT
-    if (rt->rule_driver != nullptr) {
-      rule_driver_on_private_retired(
+    if (rt->rule_driver != nullptr && rt->rule_driver_ops != nullptr) {
+      rt->rule_driver_ops->on_private_retired(
           rt->rule_driver, eff_bias, have_tr ? retired_tr.program_headers : notice->program_headers,
           have_tr ? retired_tr.program_header_count : notice->program_header_count,
           notice->image.generation);
@@ -596,7 +600,9 @@ void reset_connector_locks_in_child(yukiconnector_c_runtime* rt) noexcept {
 #endif
 #endif
 #if YUKICONNECTOR_HAS_PLT
-  if (rt->rule_driver != nullptr) rule_driver_reset_after_fork_child(rt->rule_driver);
+  if (rt->rule_driver != nullptr && rt->rule_driver_ops != nullptr) {
+    rt->rule_driver_ops->reset_after_fork_child(rt->rule_driver);
+  }
 #endif
 }
 
@@ -1013,8 +1019,8 @@ int32_t detach_linker_internal(yukiconnector_c_runtime* rt, bool destroy_owned,
     __atomic_store_n(&rt->observer_registered, 0, __ATOMIC_RELEASE);
   }
 #if YUKICONNECTOR_HAS_PLT
-  if (rt->rule_driver != nullptr) {
-    rule_driver_set_mux_attached(rt->rule_driver, false);
+  if (rt->rule_driver != nullptr && rt->rule_driver_ops != nullptr) {
+    rt->rule_driver_ops->set_mux_attached(rt->rule_driver, false);
   }
 #endif
 #if YUKICONNECTOR_HAS_IHOOK
@@ -1091,8 +1097,8 @@ int32_t attach_linker_internal(yukiconnector_c_runtime* rt, yukilinker_c_runtime
     if (obs_rc != YUKILINKER_C_OK) return rollback(set_linker_error(out_err, obs_rc));
     __atomic_store_n(&rt->observer_registered, 1, __ATOMIC_RELEASE);
 #if YUKICONNECTOR_HAS_PLT
-    if (rt->rule_driver != nullptr) {
-      rule_driver_set_mux_attached(rt->rule_driver, true);
+    if (rt->rule_driver != nullptr && rt->rule_driver_ops != nullptr) {
+      rt->rule_driver_ops->set_mux_attached(rt->rule_driver, true);
     }
 #endif
   }
@@ -1156,13 +1162,20 @@ extern "C" int yukiconnector_c_has_feature(uint32_t feature) noexcept {
       feature == YUKICONNECTOR_C_FEATURE_OBSERVER_MUX) {
     return YUKICONNECTOR_HAS_LINKER;
   }
-  if (feature == YUKICONNECTOR_C_FEATURE_PLT || feature == YUKICONNECTOR_C_FEATURE_RULE_DRIVER) {
-    return YUKICONNECTOR_HAS_PLT;
+  if (feature == YUKICONNECTOR_C_FEATURE_PLT) return YUKICONNECTOR_HAS_PLT;
+  if (feature == YUKICONNECTOR_C_FEATURE_RULE_DRIVER) {
+    return (YUKICONNECTOR_HAS_PLT && YUKICONNECTOR_ENABLE_PLT_RULES) ? 1 : 0;
   }
   if (feature == YUKICONNECTOR_C_FEATURE_IHOOK) return YUKICONNECTOR_HAS_IHOOK;
   if (feature == YUKICONNECTOR_C_FEATURE_FORK_COORDINATOR) return 1;
-  if (feature == YUKICONNECTOR_C_FEATURE_PLT_CLOSURE ||
-      feature == YUKICONNECTOR_C_FEATURE_HYBRID_HOOK) {
+  if (feature == YUKICONNECTOR_C_FEATURE_PLT_CLOSURE) {
+#if YUKICONNECTOR_HAS_PLT && YUKICONNECTOR_HAS_IHOOK
+    return yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_SLOT_INTERCEPTOR) != 0 ? 1 : 0;
+#else
+    return 0;
+#endif
+  }
+  if (feature == YUKICONNECTOR_C_FEATURE_HYBRID_HOOK) {
     return (YUKICONNECTOR_HAS_PLT && YUKICONNECTOR_HAS_IHOOK) ? 1 : 0;
   }
   return 0;
@@ -1331,12 +1344,17 @@ extern "C" int32_t yukiconnector_c_create(const yukiconnector_c_config* cfg,
 
 #if YUKICONNECTOR_HAS_PLT
   if ((eff_cfg.flags & YUKICONNECTOR_C_MANAGE_PLT_RULES) != 0U) {
+#if YUKICONNECTOR_ENABLE_PLT_RULES
     yukiconnector_c_error_info drv_err{};
     yukiconnector_c_error_info_init(&drv_err);
-    if (yukiconnector_c_rule_driver_create(&rt->rule_driver, &drv_err) != YUKICONNECTOR_C_OK) {
+    if (create_managed_rule_driver(&rt->rule_driver, &rt->rule_driver_ops, &drv_err) !=
+        YUKICONNECTOR_C_OK) {
       if (out_err != nullptr) *out_err = drv_err;
       return fail_and_rollback(drv_err.status);
     }
+#else
+    return fail_and_rollback(set_connector_error(out_err, YUKICONNECTOR_C_FEATURE_DISABLED));
+#endif
   }
 #endif
 
@@ -1403,15 +1421,16 @@ extern "C" int32_t yukiconnector_c_destroy(yukiconnector_c_runtime* rt,
   if (fork_rc != YUKICONNECTOR_C_OK) return fork_rc;
 
 #if YUKICONNECTOR_HAS_PLT
-  if (rt->rule_driver != nullptr) {
+  if (rt->rule_driver != nullptr && rt->rule_driver_ops != nullptr) {
     yukiconnector_c_error_info drv_err{};
     yukiconnector_c_error_info_init(&drv_err);
-    const int32_t drv_rc = yukiconnector_c_rule_driver_destroy(rt->rule_driver, &drv_err);
+    const int32_t drv_rc = rt->rule_driver_ops->destroy(rt->rule_driver, &drv_err);
     if (drv_rc != YUKICONNECTOR_C_OK && drv_rc != YUKICONNECTOR_C_FORK_CHILD_UNAVAILABLE) {
       if (out_err != nullptr) *out_err = drv_err;
       return drv_rc;
     }
     rt->rule_driver = nullptr;
+    rt->rule_driver_ops = nullptr;
   }
 #endif
 
@@ -1886,12 +1905,16 @@ extern "C" yukiconnector_c_rule_driver* yukiconnector_c_borrow_rule_driver(
 }
 
 extern "C" yukiplt_c_rules* yukiconnector_c_borrow_plt_rules(yukiconnector_c_runtime* rt) noexcept {
-  return rt != nullptr ? yukiconnector_c_rule_driver_borrow_rules(rt->rule_driver) : nullptr;
+  return (rt != nullptr && rt->rule_driver != nullptr && rt->rule_driver_ops != nullptr)
+             ? rt->rule_driver_ops->borrow_rules(rt->rule_driver)
+             : nullptr;
 }
 
 extern "C" const yukiplt_c_rules* yukiconnector_c_borrow_plt_rules_const(
     const yukiconnector_c_runtime* rt) noexcept {
-  return rt != nullptr ? yukiconnector_c_rule_driver_borrow_rules_const(rt->rule_driver) : nullptr;
+  return (rt != nullptr && rt->rule_driver != nullptr && rt->rule_driver_ops != nullptr)
+             ? rt->rule_driver_ops->borrow_rules_const(rt->rule_driver)
+             : nullptr;
 }
 #endif
 
