@@ -802,6 +802,16 @@ void test_linker_plt_mux_and_fork(yukilinker_c_runtime* raw_linker, const char* 
 
     yukilinker_c_image_record img_rec{};
     TEST_CHECK(yukilinker_c_handle_image(raw_linker, h1.value, &img_rec) == YUKILINKER_C_OK);
+    const auto h1_plt = conn.plt_image_from_handle(h1.value);
+    TEST_CHECK(h1_plt.ok());
+    int hdr_prot = PROT_READ;
+    const auto* h1_phdrs = static_cast<const ElfW(Phdr)*>(h1_plt.value.program_headers);
+    for (size_t i = 0; i < h1_plt.value.program_header_count; ++i) {
+      if (h1_phdrs[i].p_type == PT_LOAD) {
+        if ((h1_phdrs[i].p_flags & PF_X) != 0U) hdr_prot |= PROT_EXEC;
+        break;
+      }
+    }
     const size_t ps = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     auto* hdr_bytes = reinterpret_cast<uint8_t*>(img_rec.mapping_start);
     if (hdr_bytes != nullptr && (img_rec.mapping_start % ps) == 0U &&
@@ -811,15 +821,15 @@ void test_linker_plt_mux_and_fork(yukilinker_c_runtime* raw_linker, const char* 
                     4U) == 0) {
       uint8_t saved_ident[4]{};
       std::memcpy(saved_ident, hdr_bytes, sizeof(saved_ident));
-      if (mprotect(hdr_bytes, ps, PROT_READ | PROT_WRITE) == 0) {
+      if (mprotect(hdr_bytes, ps, hdr_prot | PROT_WRITE) == 0) {
         std::memset(hdr_bytes, 0, sizeof(saved_ident));
-        TEST_CHECK(mprotect(hdr_bytes, ps, PROT_READ) == 0);
+        TEST_CHECK(mprotect(hdr_bytes, ps, hdr_prot) == 0);
         const auto oob_sym =
             conn.resolve_symbol("libyukiconnector_dlopen_target.so", "yukiconnector_dlopen_mul");
         TEST_CHECK(oob_sym.ok() && oob_sym.value == mul_sym.value);
-        TEST_CHECK(mprotect(hdr_bytes, ps, PROT_READ | PROT_WRITE) == 0);
+        TEST_CHECK(mprotect(hdr_bytes, ps, hdr_prot | PROT_WRITE) == 0);
         std::memcpy(hdr_bytes, saved_ident, sizeof(saved_ident));
-        TEST_CHECK(mprotect(hdr_bytes, ps, PROT_READ) == 0);
+        TEST_CHECK(mprotect(hdr_bytes, ps, hdr_prot) == 0);
       }
     }
   }
@@ -876,6 +886,71 @@ void test_linker_plt_mux_and_fork(yukilinker_c_runtime* raw_linker, const char* 
   }
   int wstatus = 0;
   TEST_CHECK(waitpid(pid, &wstatus, 0) == pid && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+  // Cross-fork premap -> child discard vs child activate with rebound observer + PLT rule.
+  {
+    const uint32_t premap_base_inits = obs_counts.pre_init;
+    const uint32_t premap_base_unmaps = obs_counts.pre_unmap;
+    const int pfd = open_dlopen_target_fd(explicit_path);
+    TEST_CHECK(pfd >= 0);
+    yukilinker_c_open_options popts{};
+    popts.size = sizeof(popts);
+    popts.backend = YUKILINKER_C_BACKEND_PRIVATE;
+    popts.flags = RTLD_NOW | RTLD_LOCAL;
+    popts.origin = "/private/libyukiconnector_dlopen_target.so";
+    yukilinker_c_error perr{};
+    const yukilinker_c_handle ph = yukilinker_c_premap_fd(raw_linker, pfd, &popts, &perr);
+    TEST_CHECK(close(pfd) == 0 && ph.generation != 0ULL &&
+               obs_counts.pre_init == premap_base_inits);
+    const auto pre_plt = conn.plt_image_from_handle(ph);
+    TEST_CHECK(!pre_plt.ok() && pre_plt.error.status == yukiconnector::Status::kBusy);
+    const auto pre_sym =
+        conn.resolve_symbol("libyukiconnector_dlopen_target.so", "yukiconnector_dlopen_mul");
+    TEST_CHECK(!pre_sym.ok());
+
+    const pid_t discard_child = fork();
+    TEST_CHECK(discard_child >= 0);
+    if (discard_child == 0) {
+      const auto dropped = conn.close_module(ph);
+      if (!dropped.ok() || !dropped.value || obs_counts.pre_init != premap_base_inits ||
+          obs_counts.pre_unmap != premap_base_unmaps) {
+        _exit(51);
+      }
+      if (!conn.shutdown().ok()) _exit(52);
+      _exit(0);
+    }
+    TEST_CHECK(waitpid(discard_child, &wstatus, 0) == discard_child && WIFEXITED(wstatus) &&
+               WEXITSTATUS(wstatus) == 0);
+
+    const pid_t activate_child = fork();
+    TEST_CHECK(activate_child >= 0);
+    if (activate_child == 0) {
+      yukilinker_c_error aerr{};
+      if (yukilinker_c_activate(raw_linker, ph, &aerr) != YUKILINKER_C_OK) _exit(53);
+      if (obs_counts.pre_init != premap_base_inits + 1U) _exit(54);
+      const auto cplt = conn.plt_image_from_handle(ph);
+      if (!cplt.ok() || cplt.value.instance_token == 0ULL) _exit(55);
+      const auto cm =
+          yukilinker_c_lookup(raw_linker, ph, "yukiconnector_dlopen_get_ctor_strlen", nullptr);
+      if (cm.found == 0U ||
+          reinterpret_cast<GetCtorStrlenFn>(reinterpret_cast<uintptr_t>(cm.address))() != 1007U) {
+        _exit(56);
+      }
+      const auto closed_act = conn.close_module(ph);
+      if (!closed_act.ok() || !closed_act.value ||
+          obs_counts.pre_unmap != premap_base_unmaps + 1U) {
+        _exit(57);
+      }
+      _exit(0);
+    }
+    TEST_CHECK(waitpid(activate_child, &wstatus, 0) == activate_child && WIFEXITED(wstatus) &&
+               WEXITSTATUS(wstatus) == 0);
+
+    const auto parent_drop = conn.close_module(ph);
+    TEST_CHECK(parent_drop.ok() && parent_drop.value && obs_counts.pre_init == premap_base_inits &&
+               obs_counts.pre_unmap == premap_base_unmaps);
+  }
+
   TEST_CHECK(conn.rules().remove_rule(fork_rule.value).ok());
 #else
   const int fd1 = open_dlopen_target_fd(explicit_path);

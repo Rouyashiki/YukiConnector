@@ -466,8 +466,8 @@ struct TrackedImageTable {
 };
 
 [[nodiscard]] inline bool linker_phase_is_mapped(uint32_t phase) noexcept {
-  return phase == YUKILINKER_C_IMAGE_RELOCATED || phase == YUKILINKER_C_IMAGE_INITIALIZING ||
-         phase == YUKILINKER_C_IMAGE_READY || phase == YUKILINKER_C_IMAGE_CLOSING;
+  return phase == YUKILINKER_C_IMAGE_INITIALIZING || phase == YUKILINKER_C_IMAGE_READY ||
+         phase == YUKILINKER_C_IMAGE_CLOSING;
 }
 
 [[nodiscard]] const void* resolve_in_memory_phdrs(const yukilinker_c_image_record* rec,

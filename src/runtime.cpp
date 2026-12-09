@@ -1113,6 +1113,11 @@ int32_t resolve_plt_image_from_record(yukiconnector_c_runtime* rt, yukilinker_c_
                                       const yukilinker_c_image_record& rec,
                                       yukiplt_c_image* out_image,
                                       yukiconnector_c_error_info* out_err) noexcept {
+  if (rec.phase == YUKILINKER_C_IMAGE_MAPPING || rec.phase == YUKILINKER_C_IMAGE_RELOCATED) {
+    return set_linker_error(out_err, YUKILINKER_C_BUSY, 0,
+                            rec.phase == YUKILINKER_C_IMAGE_RELOCATED ? YUKILINKER_C_INITIALIZATION
+                                                                      : YUKILINKER_C_METADATA);
+  }
   if (!linker_phase_is_mapped(rec.phase) || rec.program_header_count == 0U ||
       rec.program_header_count > 64U) {
     return set_connector_error(out_err, YUKICONNECTOR_C_INVALID_ARGUMENT);
