@@ -258,6 +258,8 @@ if(YUKICONNECTOR_ENABLE_IHOOK)
           "Enable pthread_key_t secondary fast-slot validation" FORCE)
         set(YUKIIHOOK_ENABLE_RAW_ATFORK OFF CACHE BOOL
           "Allow libc pthread_atfork registration in native fork mode" FORCE)
+        set(YUKIIHOOK_ENABLE_VMA_NAMING OFF CACHE BOOL
+          "Enable default anonymous VMA naming for pools and arenas" FORCE)
       elseif(NOT YUKICONNECTOR_ENABLE_RAW_ATFORK)
         set(YUKIIHOOK_ENABLE_RAW_ATFORK OFF CACHE BOOL
           "Allow libc pthread_atfork registration in native fork mode" FORCE)

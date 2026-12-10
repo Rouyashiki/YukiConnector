@@ -587,6 +587,19 @@ template <
   out.error = ErrorInfo::from_c(c_err);
   return out;
 }
+
+[[nodiscard]] inline Result<yukiihook_c_symbol_info> resolve_image_symbol(
+    const yukiihook_c_image_view& view, const char* sym_name, const char* sym_version = nullptr,
+    uint32_t flags = YUKIIHOOK_C_RESOLVE_DYNSYM) noexcept {
+  Result<yukiihook_c_symbol_info> out;
+  out.value.struct_size = sizeof(out.value);
+  yukiconnector_c_error_info c_err{};
+  yukiconnector_c_error_info_init(&c_err);
+  (void)yukiconnector_c_resolve_image_symbol(&view, sym_name, sym_version, flags, &out.value,
+                                             &c_err);
+  out.error = ErrorInfo::from_c(c_err);
+  return out;
+}
 #endif  // YUKICONNECTOR_HAS_IHOOK
 
 #if YUKICONNECTOR_HAS_PLT
@@ -1138,6 +1151,17 @@ class LinkerIhookBridge {
 #endif  // YUKICONNECTOR_HAS_LINKER && YUKICONNECTOR_HAS_IHOOK
 
 #if YUKICONNECTOR_HAS_PLT && YUKICONNECTOR_HAS_IHOOK
+[[nodiscard]] inline Result<yukiihook_c_image_view> view_from_plt_image(
+    const yukiplt_c_image& image, const char* name = nullptr,
+    uint32_t flags = YUKIIHOOK_C_IMAGE_FLAG_SYSTEM) noexcept {
+  Result<yukiihook_c_image_view> out;
+  out.value.struct_size = sizeof(out.value);
+  const int32_t rc = yukiconnector_c_view_from_plt_image(&image, name, flags, &out.value);
+  out.error = {static_cast<Status>(rc),
+               rc == YUKICONNECTOR_C_OK ? ErrorSource::kNone : ErrorSource::kConnector, rc, 0, 0};
+  return out;
+}
+
 class PltClosureHook {
  public:
   PltClosureHook() noexcept = default;

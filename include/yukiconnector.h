@@ -224,6 +224,10 @@ yukiconnector_c_linker_ihook_unbind(yukiconnector_c_linker_ihook_bridge* bridge,
 YUKICONNECTOR_API int32_t yukiconnector_c_plt_image_from_view(
     const yukiihook_c_image_view* view, yukiplt_c_image* out_image) YUKICONNECTOR_C_NOEXCEPT;
 
+YUKICONNECTOR_API int32_t
+yukiconnector_c_view_from_plt_image(const yukiplt_c_image* image, const char* name, uint32_t flags,
+                                    yukiihook_c_image_view* out_view) YUKICONNECTOR_C_NOEXCEPT;
+
 typedef struct yukiconnector_c_plt_closure_hook {
   yukiplt_c_handle plt_handle;
   void* direct_original;
@@ -590,6 +594,11 @@ YUKICONNECTOR_API int32_t yukiconnector_c_symbol_attach(
 YUKICONNECTOR_API int32_t
 yukiconnector_c_symbol_uninstall(yukiihook_c_symbol_hook* handle, uint32_t unhook_mode,
                                  yukiconnector_c_error_info* out_err) YUKICONNECTOR_C_NOEXCEPT;
+
+YUKICONNECTOR_API int32_t yukiconnector_c_resolve_image_symbol(
+    const yukiihook_c_image_view* view, const char* sym_name, const char* sym_version,
+    uint32_t flags, yukiihook_c_symbol_info* out_info,
+    yukiconnector_c_error_info* out_err) YUKICONNECTOR_C_NOEXCEPT;
 #endif  // YUKICONNECTOR_HAS_IHOOK
 
 // NOLINTEND(modernize-use-using, modernize-redundant-void-arg)

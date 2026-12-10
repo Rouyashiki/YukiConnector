@@ -272,6 +272,24 @@ extern "C" int32_t yukiconnector_c_plt_image_from_view(const yukiihook_c_image_v
   return YUKICONNECTOR_C_OK;
 }
 
+extern "C" int32_t yukiconnector_c_view_from_plt_image(const yukiplt_c_image* image,
+                                                       const char* name, uint32_t flags,
+                                                       yukiihook_c_image_view* out_view) noexcept {
+  if (image == nullptr || out_view == nullptr) return YUKICONNECTOR_C_NULL_POINTER;
+  if (image->program_headers == nullptr || image->program_header_count == 0U) {
+    return YUKICONNECTOR_C_INVALID_ARGUMENT;
+  }
+  std::memset(out_view, 0, sizeof(*out_view));
+  out_view->struct_size = sizeof(*out_view);
+  out_view->flags = flags;
+  out_view->instance_token = image->instance_token;
+  out_view->load_bias = image->load_bias;
+  out_view->program_headers = image->program_headers;
+  out_view->program_header_count = image->program_header_count;
+  out_view->name = name;
+  return YUKICONNECTOR_C_OK;
+}
+
 extern "C" int32_t yukiconnector_c_plt_install_closure(
     yukiconnector_c_plt_closure_hook* out, const yukiplt_c_image* image,
     const yukiplt_c_function_selector* selector, void* replacement, void* user_data,

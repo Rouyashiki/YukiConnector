@@ -253,6 +253,14 @@ extern "C" int32_t yukiconnector_c_symbol_uninstall(yukiihook_c_symbol_hook* han
       out_err, yukiihook_c_symbol_hook_uninstall(handle, unhook_mode));
 }
 
+extern "C" int32_t yukiconnector_c_resolve_image_symbol(
+    const yukiihook_c_image_view* view, const char* sym_name, const char* sym_version,
+    uint32_t flags, yukiihook_c_symbol_info* out_info,
+    yukiconnector_c_error_info* out_err) noexcept {
+  return yukiconnector::internal::set_ihook_error(
+      out_err, yukiihook_c_resolve_image_symbol(view, sym_name, sym_version, flags, out_info));
+}
+
 #else
 
 namespace yukiconnector::internal {

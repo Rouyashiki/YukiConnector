@@ -174,6 +174,43 @@ void test_ihook_convenience_forwarding() {
 #endif
   yukiihook::drain_retired(true);
 #endif
+#if YUKICONNECTOR_HAS_IHOOK
+  {
+    yukiihook_c_pool_policy pol{};
+    pol.struct_size = sizeof(pol);
+    TEST_CHECK(yukiihook_c_get_pool_policy(&pol) == YUKIIHOOK_C_SUCCESS);
+#if defined(YUKICONNECTOR_TEST_EXPECT_VMA_NAMING)
+    TEST_CHECK(pol.name_vmas == static_cast<uint32_t>(YUKICONNECTOR_TEST_EXPECT_VMA_NAMING));
+#endif
+  }
+#endif
+#if YUKICONNECTOR_HAS_PLT && YUKICONNECTOR_HAS_IHOOK
+  {
+    yukiplt_c_image plt_img{};
+#if !defined(YUKICONNECTOR_TEST_SHARED)
+    const void* probe_addr = fn_to_void(&yukiconnector_test_file_backed_add);
+    const char* probe_sym = "yukiconnector_test_file_backed_add";
+    const char* probe_name = "libyukiconnector_test_target.so";
+#else
+    const void* probe_addr = fn_to_void(&strlen);
+    const char* probe_sym = "strlen";
+    const char* probe_name = "libc.so";
+#endif
+    TEST_CHECK(yukiplt_c_image_containing(probe_addr, &plt_img).code == YUKIPLT_C_SUCCESS);
+    auto view_res = yukiconnector::view_from_plt_image(plt_img, probe_name);
+    TEST_CHECK(view_res.ok());
+    auto sym_res = yukiconnector::resolve_image_symbol(view_res.value, probe_sym);
+    TEST_CHECK(sym_res.ok() && sym_res.value.address != nullptr);
+#if !defined(YUKICONNECTOR_TEST_SHARED)
+    TEST_CHECK((reinterpret_cast<uintptr_t>(sym_res.value.address) & ~uintptr_t{1}) ==
+               (reinterpret_cast<uintptr_t>(probe_addr) & ~uintptr_t{1}));
+#endif
+    auto miss_res =
+        yukiconnector::resolve_image_symbol(view_res.value, "yukiconnector_missing_export_symbol");
+    TEST_CHECK(!miss_res.ok() && miss_res.error.status == yukiconnector::Status::kNotFound &&
+               miss_res.error.source == yukiconnector::ErrorSource::kIhook);
+  }
+#endif
 }
 
 void test_dispatcher_timeout_inheritance_in_child() {

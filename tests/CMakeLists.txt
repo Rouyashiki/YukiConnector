@@ -39,6 +39,10 @@ set_target_properties(c_host PROPERTIES
 target_link_libraries(c_host PRIVATE
   YukiConnector::yukiconnector yukiconnector_test_target Threads::Threads ${CMAKE_DL_LIBS})
 target_compile_options(c_host PRIVATE ${_yc_test_c_flags})
+if(DEFINED YUKIIHOOK_ENABLE_VMA_NAMING)
+  target_compile_definitions(c_host PRIVATE
+    "YUKICONNECTOR_TEST_EXPECT_VMA_NAMING=$<BOOL:${YUKIIHOOK_ENABLE_VMA_NAMING}>")
+endif()
 add_test(NAME c_host COMMAND c_host)
 
 add_executable(cpp_host cpp_host.cpp)
@@ -47,6 +51,10 @@ set_target_properties(cpp_host PROPERTIES
 target_link_libraries(cpp_host PRIVATE
   YukiConnector::yukiconnector yukiconnector_test_target Threads::Threads ${CMAKE_DL_LIBS})
 target_compile_options(cpp_host PRIVATE ${_yc_test_cxx_flags})
+if(DEFINED YUKIIHOOK_ENABLE_VMA_NAMING)
+  target_compile_definitions(cpp_host PRIVATE
+    "YUKICONNECTOR_TEST_EXPECT_VMA_NAMING=$<BOOL:${YUKIIHOOK_ENABLE_VMA_NAMING}>")
+endif()
 if(YUKICONNECTOR_TARGET_IS_ARM64 AND YUKICONNECTOR_HAS_BRANCH_PROTECTION)
   target_compile_options(cpp_host PRIVATE -mbranch-protection=standard)
 endif()

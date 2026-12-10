@@ -10,6 +10,10 @@
 
 #include "yukiconnector.h"
 
+#if YUKICONNECTOR_HAS_IHOOK && !defined(YUKICONNECTOR_TEST_SHARED)
+extern int yukiconnector_test_file_backed_add(int a, int b);
+#endif
+
 #define C_CHECK(cond)                                                              \
   do {                                                                             \
     if (!(cond)) {                                                                 \
@@ -477,6 +481,64 @@ static int run_c_host_checks(void) {
     }
     C_CHECK(yukiconnector_c_inline_drain_and_check_idle(1) == 1);
 #endif
+  }
+#endif
+
+#if YUKICONNECTOR_HAS_IHOOK
+  {
+    yukiihook_c_pool_policy pol;
+    memset(&pol, 0, sizeof(pol));
+    pol.struct_size = sizeof(pol);
+    C_CHECK(yukiihook_c_get_pool_policy(&pol) == YUKIIHOOK_C_SUCCESS);
+#if defined(YUKICONNECTOR_TEST_EXPECT_VMA_NAMING)
+    C_CHECK(pol.name_vmas == (uint32_t)YUKICONNECTOR_TEST_EXPECT_VMA_NAMING);
+#endif
+  }
+#endif
+
+#if YUKICONNECTOR_HAS_PLT && YUKICONNECTOR_HAS_IHOOK
+  {
+    yukiihook_c_image_view bad_view;
+    C_CHECK(yukiconnector_c_view_from_plt_image(NULL, "libc.so", YUKIIHOOK_C_IMAGE_FLAG_SYSTEM,
+                                                &bad_view) == YUKICONNECTOR_C_NULL_POINTER);
+    yukiplt_c_image zero_img;
+    memset(&zero_img, 0, sizeof(zero_img));
+    C_CHECK(yukiconnector_c_view_from_plt_image(&zero_img, "libc.so", YUKIIHOOK_C_IMAGE_FLAG_SYSTEM,
+                                                &bad_view) == YUKICONNECTOR_C_INVALID_ARGUMENT);
+
+    yukiplt_c_image plt_img;
+    memset(&plt_img, 0, sizeof(plt_img));
+#if !defined(YUKICONNECTOR_TEST_SHARED)
+    const void* probe_addr = (const void*)(uintptr_t)&yukiconnector_test_file_backed_add;
+    const char* probe_sym = "yukiconnector_test_file_backed_add";
+    const char* probe_name = "libyukiconnector_test_target.so";
+#else
+    const void* probe_addr = (const void*)(uintptr_t)&strlen;
+    const char* probe_sym = "strlen";
+    const char* probe_name = "libc.so";
+#endif
+    C_CHECK(yukiplt_c_image_containing(probe_addr, &plt_img).code == YUKIPLT_C_SUCCESS);
+    yukiihook_c_image_view view;
+    C_CHECK(yukiconnector_c_view_from_plt_image(&plt_img, probe_name, YUKIIHOOK_C_IMAGE_FLAG_SYSTEM,
+                                                &view) == YUKICONNECTOR_C_OK);
+
+    yukiihook_c_symbol_info sym_info;
+    memset(&sym_info, 0, sizeof(sym_info));
+    sym_info.struct_size = sizeof(sym_info);
+    yukiconnector_c_error_info resolve_err;
+    yukiconnector_c_error_info_init(&resolve_err);
+    C_CHECK(yukiconnector_c_resolve_image_symbol(&view, probe_sym, NULL, YUKIIHOOK_C_RESOLVE_DYNSYM,
+                                                 &sym_info, &resolve_err) == YUKICONNECTOR_C_OK);
+    C_CHECK(sym_info.address != NULL && resolve_err.status == YUKICONNECTOR_C_OK);
+#if !defined(YUKICONNECTOR_TEST_SHARED)
+    C_CHECK(((uintptr_t)sym_info.address & ~(uintptr_t)1U) ==
+            ((uintptr_t)probe_addr & ~(uintptr_t)1U));
+#endif
+    yukiconnector_c_error_info_init(&resolve_err);
+    C_CHECK(yukiconnector_c_resolve_image_symbol(&view, "yukiconnector_definitely_missing_sym_name",
+                                                 NULL, YUKIIHOOK_C_RESOLVE_DYNSYM, &sym_info,
+                                                 &resolve_err) == YUKICONNECTOR_C_NOT_FOUND &&
+            resolve_err.source == YUKICONNECTOR_C_SOURCE_IHOOK);
   }
 #endif
 
