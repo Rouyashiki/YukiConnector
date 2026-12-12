@@ -35,6 +35,12 @@ All supported Android ABIs can install into the same prefix. Exported targets,
 | `YUKICONNECTOR_SYSTEM_PHDR_ITERATOR` | `""` | Custom `dl_iterate_phdr`-compatible C identifier propagated to `YukiConnector`, `YukiPLT`, and `YukiIhook` |
 | `YUKICONNECTOR_WERROR` | `${PROJECT_IS_TOP_LEVEL}` | Treat compiler warnings as errors |
 
+The bundled YukiPLT SDK compiles all its implementation files with
+`-fno-exceptions` and leaves host exception settings unchanged. Static, shared
+and embedded builds use the same checked, move-only C++ result storage.
+`YUKIPLT_EMBEDDED=ON` requires a static POSIX build. Rebuild C++ consumers
+with matching YukiPLT headers and the exported target. The C ABI remains v1.
+
 For a source build, `AUTO` uses the selected profile and any explicit
 `YUKIIHOOK_ENABLE_SYMBOL_RESOLVER` or `YUKIIHOOK_ENABLE_DEBUGDATA_XZ` settings.
 Setting the corresponding Connector option to `ON` or `OFF` temporarily overrides
@@ -89,6 +95,10 @@ target_sources(core PRIVATE ${YUKICONNECTOR_SOURCES})
 target_include_directories(core PRIVATE ${YUKICONNECTOR_INCLUDE_DIRS})
 target_compile_definitions(core PRIVATE ${YUKICONNECTOR_EMBED_DEFINITIONS})
 ```
+
+Include this manifest in the directory that creates the target. It applies
+`-fno-exceptions` only to the YukiConnector source files. Host files keep their
+own compiler options.
 
 Link `core` against the enabled component targets (`YukiLinker::runtime`,
 `YukiPLT::yukiplt`, `YukiIhook::yukiihook`), `Threads::Threads`, and

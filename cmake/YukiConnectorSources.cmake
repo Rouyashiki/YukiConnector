@@ -16,6 +16,23 @@ set(YUKICONNECTOR_SOURCES
   "${CMAKE_CURRENT_LIST_DIR}/../src/ihook_api.cpp"
 )
 
+# Keep host translation units independent when sources share a target.
+if(NOT CMAKE_SCRIPT_MODE_FILE)
+  set(_yc_no_exceptions_options -fno-exceptions
+    "$<$<COMPILE_LANGUAGE:CXX>:-include${CMAKE_CURRENT_LIST_DIR}/../src/no_exceptions.hpp>")
+  set_property(SOURCE ${YUKICONNECTOR_SOURCES} APPEND PROPERTY COMPILE_OPTIONS
+    ${_yc_no_exceptions_options})
+endif()
+
+function(yukiconnector_apply_embedded_source_options target)
+  if(TARGET "${target}" AND DEFINED YUKICONNECTOR_SOURCES)
+    set_property(SOURCE ${YUKICONNECTOR_SOURCES} TARGET_DIRECTORY "${target}" APPEND PROPERTY
+      COMPILE_OPTIONS
+      -fno-exceptions
+      "$<$<COMPILE_LANGUAGE:CXX>:-include${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/no_exceptions.hpp>")
+  endif()
+endfunction()
+
 set(_yc_src_abi "${CMAKE_ANDROID_ARCH_ABI}")
 if(NOT _yc_src_abi)
   set(_yc_src_abi "${ANDROID_ABI}")

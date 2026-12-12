@@ -34,7 +34,7 @@ endif()
 
 target_compile_options(yukiconnector PRIVATE
   ${_yc_warn_flags}
-  -fno-exceptions
+  ${_yc_no_exceptions_options}
   -fno-rtti
   "$<$<COMPILE_LANGUAGE:CXX>:-fno-threadsafe-statics>"
   -funwind-tables
@@ -69,8 +69,8 @@ if(YUKICONNECTOR_STEALTH_EMBED)
     "${PROJECT_SOURCE_DIR}/src/linker_ihook.cpp"
     "${PROJECT_SOURCE_DIR}/src/plt_ihook.cpp"
     "${PROJECT_SOURCE_DIR}/src/ihook_api.cpp")
-  set_source_files_properties(${_yc_no_unwind_sources} PROPERTIES
-    COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:-fno-unwind-tables>;$<$<NOT:$<CONFIG:Debug>>:-fno-asynchronous-unwind-tables>")
+  set_property(SOURCE ${_yc_no_unwind_sources} APPEND PROPERTY COMPILE_OPTIONS
+    "$<$<NOT:$<CONFIG:Debug>>:-fno-unwind-tables>;$<$<NOT:$<CONFIG:Debug>>:-fno-asynchronous-unwind-tables>")
   unset(_yc_no_unwind_sources)
 endif()
 

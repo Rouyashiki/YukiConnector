@@ -217,7 +217,6 @@ if(YUKICONNECTOR_ENABLE_PLT)
       endif()
       if(YUKICONNECTOR_STEALTH_EMBED)
         target_compile_options(yukiplt PRIVATE
-          -fexceptions
           -fno-stack-protector
           "$<$<COMPILE_LANG_AND_ID:CXX,Clang>:-fno-c++-static-destructors>"
           "$<$<NOT:$<CONFIG:Debug>>:-ffunction-sections>"

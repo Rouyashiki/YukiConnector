@@ -29,6 +29,9 @@ function(check_options dir profile resolver xz expected_resolver expected_xz)
       if(NOT effective STREQUAL "-fno-exceptions")
         message(FATAL_ERROR "Expected ${target} to disable exceptions, got ${command}")
       endif()
+      if(target STREQUAL "yukiconnector" AND NOT command MATCHES "no_exceptions[.]hpp")
+        message(FATAL_ERROR "Missing Connector exception guard in ${command}")
+      endif()
       if(target STREQUAL "yukiihook" AND
          (NOT command MATCHES "YUKIIHOOK_ENABLE_SYMBOL_RESOLVER=${expected_resolver}" OR
           NOT command MATCHES "YUKIIHOOK_ENABLE_DEBUGDATA_XZ=${expected_xz}"))
