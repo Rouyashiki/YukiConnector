@@ -25,6 +25,15 @@ and optionally populates `yukiconnector_c_error_info`:
 Initialize option and configuration records with `yukiconnector_c_config_init`
 and `yukiconnector_c_error_info_init` so `struct_size` matches the caller's header.
 
+## Image symbol visitor contract
+
+The `enumerate_image_symbols` C++ template checks at compile time that the
+visitor accepts `(const yukiihook_c_symbol_info&, const char*, const char*)`
+and can return a `bool` without throwing. Return `true` to continue or `false`
+to stop. The `yukiihook_c_symbol_visit_fn` overload uses the C convention of
+zero to continue and nonzero to stop. Its caller must prevent exceptions
+from leaving the callback. Copy any strings needed beyond the callback.
+
 ## Runtime and standalone bridges
 
 | Area | C entry points (`yukiconnector_c_*`) | C++17 wrappers (`yukiconnector::*`) |

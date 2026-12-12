@@ -209,6 +209,59 @@ void test_ihook_convenience_forwarding() {
         yukiconnector::resolve_image_symbol(view_res.value, "yukiconnector_missing_export_symbol");
     TEST_CHECK(!miss_res.ok() && miss_res.error.status == yukiconnector::Status::kNotFound &&
                miss_res.error.source == yukiconnector::ErrorSource::kIhook);
+
+    bool enum_found = false;
+    size_t enum_count = 0U;
+    auto enum_err = yukiconnector::enumerate_image_symbols(
+        view_res.value,
+        [&](const yukiihook_c_symbol_info& info, const char* name, const char*) noexcept {
+          ++enum_count;
+          if (std::strcmp(name, probe_sym) == 0) {
+            TEST_CHECK(info.address != nullptr);
+#if !defined(YUKICONNECTOR_TEST_SHARED)
+            TEST_CHECK((reinterpret_cast<uintptr_t>(info.address) & ~uintptr_t{1}) ==
+                       (reinterpret_cast<uintptr_t>(probe_addr) & ~uintptr_t{1}));
+#endif
+            enum_found = true;
+          }
+          return true;
+        },
+        YUKIIHOOK_C_RESOLVE_DYNSYM | YUKIIHOOK_C_RESOLVE_NO_CACHE);
+    TEST_CHECK(enum_err.ok() && enum_found && enum_count >= 1U);
+
+    size_t stop_count = 0U;
+    auto stop_err = yukiconnector::enumerate_image_symbols(
+        view_res.value,
+        [&](const yukiihook_c_symbol_info&, const char*, const char*) noexcept {
+          ++stop_count;
+          return false;
+        },
+        YUKIIHOOK_C_RESOLVE_DYNSYM | YUKIIHOOK_C_RESOLVE_NO_CACHE);
+    TEST_CHECK(stop_err.ok() && stop_count == 1U);
+
+    auto bad_enum_err = yukiconnector::enumerate_image_symbols(
+        view_res.value,
+        [](const yukiihook_c_symbol_info&, const char*, const char*) noexcept { return true; },
+        YUKIIHOOK_C_RESOLVE_ALLOW_CLONE_SUFFIX);
+    TEST_CHECK(!bad_enum_err.ok() &&
+               bad_enum_err.status == yukiconnector::Status::kInvalidArgument &&
+               bad_enum_err.source == yukiconnector::ErrorSource::kIhook);
+
+    if (yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_SYMBOL_RESOLVER) == 1) {
+      bool ext_found = false;
+      auto ext_err = yukiconnector::enumerate_image_symbols(
+          view_res.value,
+          [&](const yukiihook_c_symbol_info& info, const char* name, const char*) noexcept {
+            if (std::strcmp(name, probe_sym) == 0 && info.address != nullptr) {
+              ext_found = true;
+              return false;
+            }
+            return true;
+          },
+          YUKIIHOOK_C_RESOLVE_DYNSYM | YUKIIHOOK_C_RESOLVE_SYMTAB | YUKIIHOOK_C_RESOLVE_DEBUGDATA |
+              YUKIIHOOK_C_RESOLVE_NO_CACHE);
+      TEST_CHECK(ext_err.ok() && ext_found);
+    }
   }
 #endif
 }

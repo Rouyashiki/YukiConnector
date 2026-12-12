@@ -9,11 +9,49 @@ enable_testing()
 add_subdirectory(.. sdk)
 find_package(Threads REQUIRED)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING AND TARGET yukiihook
+   AND CMAKE_GENERATOR MATCHES "Ninja|Makefiles")
+  get_directory_property(_ihook_source DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/sdk" DEFINITION _yc_ihook_dir)
+  get_directory_property(_ihook_overrides DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/sdk" DEFINITION _yc_ihook_overrides)
+  if(_ihook_source AND "SYMBOL_RESOLVER" IN_LIST _ihook_overrides AND "DEBUGDATA_XZ" IN_LIST _ihook_overrides)
+    add_test(NAME ihook_options COMMAND "${CMAKE_COMMAND}"
+      "-Dhost_generator=${CMAKE_GENERATOR}" "-Dhost_make=${CMAKE_MAKE_PROGRAM}"
+      "-Dhost_cc=${CMAKE_C_COMPILER}" "-Dhost_cxx=${CMAKE_CXX_COMPILER}"
+      "-Dihook_source=${_ihook_source}" -P "${CMAKE_CURRENT_SOURCE_DIR}/ihook_options.cmake")
+  endif()
+endif()
+
 set(_yc_test_cxx_flags -Wall -Wextra -Wpedantic -Werror -UNDEBUG -fno-exceptions -fno-rtti
   -funwind-tables "$<$<CXX_COMPILER_ID:GNU>:-fno-ipa-ra;-fno-ipa-cp-clone>")
 set(_yc_test_c_flags -Wall -Wextra -Wpedantic -Werror -UNDEBUG -funwind-tables
   "$<$<C_COMPILER_ID:GNU>:-fno-ipa-ra>")
 add_compile_definitions("$<$<PLATFORM_ID:Linux>:_GNU_SOURCE=1>")
+
+if(_YUKICONNECTOR_RESOLVED_ENABLE_IHOOK)
+  # Exercise the inline error conversions without linking any runtime.
+  add_executable(ihook_errors ihook_errors.cpp)
+  target_compile_features(ihook_errors PRIVATE cxx_std_17)
+  target_compile_options(ihook_errors PRIVATE ${_yc_test_cxx_flags})
+  target_include_directories(ihook_errors PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+    "$<TARGET_PROPERTY:yukiconnector,INTERFACE_INCLUDE_DIRECTORIES>")
+  target_compile_definitions(ihook_errors PRIVATE
+    YUKICONNECTOR_HAS_IHOOK=1 YUKICONNECTOR_HAS_LINKER=0 YUKICONNECTOR_HAS_PLT=0)
+  add_test(NAME ihook_errors COMMAND ihook_errors)
+
+  if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+     AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    foreach(_mode IN ITEMS noexcept throwing)
+      add_test(NAME ihook_visitor_${_mode} COMMAND "${CMAKE_CXX_COMPILER}"
+        -std=c++17 -fno-exceptions -fno-rtti -fsyntax-only
+        "-I$<JOIN:$<TARGET_PROPERTY:ihook_errors,INCLUDE_DIRECTORIES>,;-I>"
+        "-D$<JOIN:$<TARGET_PROPERTY:ihook_errors,COMPILE_DEFINITIONS>,;-D>"
+        "-DYC_TEST_THROWING=$<STREQUAL:${_mode},throwing>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ihook_visitor.cpp" COMMAND_EXPAND_LISTS)
+    endforeach()
+    set_tests_properties(ihook_visitor_throwing PROPERTIES
+      PASS_REGULAR_EXPRESSION "enumerate_image_symbols visitor must be noexcept")
+  endif()
+endif()
 
 add_library(yukiconnector_test_target SHARED module.c)
 set_target_properties(yukiconnector_test_target PROPERTIES

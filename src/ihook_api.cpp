@@ -261,6 +261,13 @@ extern "C" int32_t yukiconnector_c_resolve_image_symbol(
       out_err, yukiihook_c_resolve_image_symbol(view, sym_name, sym_version, flags, out_info));
 }
 
+extern "C" int32_t yukiconnector_c_enumerate_image_symbols(
+    const yukiihook_c_image_view* view, uint32_t resolve_flags, yukiihook_c_symbol_visit_fn visitor,
+    void* user_data, yukiconnector_c_error_info* out_err) noexcept {
+  return yukiconnector::internal::set_ihook_error(
+      out_err, yukiihook_c_enumerate_image_symbols(view, resolve_flags, visitor, user_data));
+}
+
 #else
 
 namespace yukiconnector::internal {

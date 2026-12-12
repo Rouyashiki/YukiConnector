@@ -155,12 +155,31 @@ const void* resolve_in_memory_phdrs(const yukilinker_c_image_record* rec, const 
 }
 
 bool lookup_private_image_symbol(yukilinker_c_runtime* rt, yukilinker_c_image_id id,
-                                 const char* sym_name, void** out_addr, size_t* out_size) noexcept {
+                                 const char* sym_name, void** out_addr, size_t* out_size,
+                                 bool acquire_lease) noexcept {
   if (out_addr != nullptr) *out_addr = nullptr;
   if (out_size != nullptr) *out_size = 0U;
   if (rt == nullptr || sym_name == nullptr || sym_name[0] == '\0' || out_addr == nullptr ||
       id.generation == 0U) {
     return false;
+  }
+
+  struct ScopedExecLease {
+    yukilinker_c_runtime* rt = nullptr;
+    yukilinker_c_lease lease{};
+    ~ScopedExecLease() noexcept {
+      if (rt != nullptr && lease.value != 0U) {
+        (void)yukilinker_c_image_release(rt, &lease);
+      }
+    }
+  } exec_lease;
+  if (acquire_lease) {
+    if (yukilinker_c_image_acquire(rt, id, YUKILINKER_C_LEASE_EXECUTION, &exec_lease.lease) !=
+            YUKILINKER_C_OK ||
+        exec_lease.lease.value == 0U) {
+      return false;
+    }
+    exec_lease.rt = rt;
   }
 
   yukilinker_c_image_record rec{};

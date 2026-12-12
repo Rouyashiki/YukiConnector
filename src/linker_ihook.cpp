@@ -285,7 +285,7 @@ int provider_lookup_symbol(void* context, uint64_t instance_token, uint64_t name
   yukilinker_c_runtime* rt = __atomic_load_n(&b->runtime, __ATOMIC_ACQUIRE);
   if (rt == nullptr) return 0;
   return lookup_private_image_symbol(rt, {instance_token, namespace_id}, sym_name, out_addr,
-                                     out_size)
+                                     out_size, !b->table.in_observer_on_current_thread())
              ? 1
              : 0;
 }

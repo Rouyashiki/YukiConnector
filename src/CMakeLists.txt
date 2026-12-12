@@ -208,6 +208,7 @@ configure_file(
 install(FILES
   "${CMAKE_CURRENT_BINARY_DIR}/YukiConnectorConfig.cmake"
   "${CMAKE_CURRENT_BINARY_DIR}/YukiConnectorConfigVersion.cmake"
+  "${PROJECT_SOURCE_DIR}/cmake/YukiConnectorIhook.cmake"
   DESTINATION "${_yc_install_cmakedir}" COMPONENT production)
 
 install(FILES

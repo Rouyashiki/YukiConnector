@@ -50,6 +50,33 @@ static int bus_unsubscribe(void* host_ctx, uint64_t sub) {
   return 0;
 }
 
+#if YUKICONNECTOR_HAS_PLT && YUKICONNECTOR_HAS_IHOOK
+typedef struct {
+  const char* want_name;
+  const void* expected_addr;
+  int found;
+  size_t count;
+  int stop_after_one;
+} CHostEnumState;
+
+static int visit_c_host_sym_cb(const yukiihook_c_symbol_info* info, const char* sym_name,
+                               const char* sym_version, void* user_data) {
+  (void)sym_version;
+  CHostEnumState* st = (CHostEnumState*)user_data;
+  if (info == NULL || sym_name == NULL || st == NULL) return 1;
+  ++st->count;
+  if (st->want_name != NULL && strcmp(sym_name, st->want_name) == 0) {
+    C_CHECK(info->address != NULL);
+    if (st->expected_addr != NULL) {
+      C_CHECK(((uintptr_t)info->address & ~(uintptr_t)1U) ==
+              ((uintptr_t)st->expected_addr & ~(uintptr_t)1U));
+    }
+    st->found = 1;
+  }
+  return st->stop_after_one ? 1 : 0;
+}
+#endif
+
 #if YUKICONNECTOR_HAS_LINKER
 #include <android/dlext.h>
 #include <dlfcn.h>
@@ -539,6 +566,51 @@ static int run_c_host_checks(void) {
                                                  NULL, YUKIIHOOK_C_RESOLVE_DYNSYM, &sym_info,
                                                  &resolve_err) == YUKICONNECTOR_C_NOT_FOUND &&
             resolve_err.source == YUKICONNECTOR_C_SOURCE_IHOOK);
+
+    CHostEnumState enum_st;
+    memset(&enum_st, 0, sizeof(enum_st));
+    enum_st.want_name = probe_sym;
+#if !defined(YUKICONNECTOR_TEST_SHARED)
+    enum_st.expected_addr = probe_addr;
+#endif
+    yukiconnector_c_error_info_init(&resolve_err);
+    C_CHECK(yukiconnector_c_enumerate_image_symbols(NULL, YUKIIHOOK_C_RESOLVE_DYNSYM,
+                                                    visit_c_host_sym_cb, &enum_st,
+                                                    &resolve_err) == YUKICONNECTOR_C_NULL_POINTER &&
+            resolve_err.source == YUKICONNECTOR_C_SOURCE_IHOOK);
+    yukiconnector_c_error_info_init(&resolve_err);
+    C_CHECK(yukiconnector_c_enumerate_image_symbols(
+                &view, YUKIIHOOK_C_RESOLVE_DYNSYM | YUKIIHOOK_C_RESOLVE_NO_CACHE,
+                visit_c_host_sym_cb, &enum_st, &resolve_err) == YUKICONNECTOR_C_OK &&
+            resolve_err.status == YUKICONNECTOR_C_OK && enum_st.found == 1 && enum_st.count >= 1U);
+
+    enum_st.found = 0;
+    enum_st.count = 0U;
+    enum_st.stop_after_one = 1;
+    yukiconnector_c_error_info_init(&resolve_err);
+    C_CHECK(yukiconnector_c_enumerate_image_symbols(
+                &view, YUKIIHOOK_C_RESOLVE_DYNSYM | YUKIIHOOK_C_RESOLVE_NO_CACHE,
+                visit_c_host_sym_cb, &enum_st, &resolve_err) == YUKICONNECTOR_C_OK &&
+            enum_st.count == 1U);
+
+    if (yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_SYMBOL_RESOLVER) == 1) {
+      enum_st.found = 0;
+      enum_st.count = 0U;
+      enum_st.stop_after_one = 0;
+      yukiconnector_c_error_info_init(&resolve_err);
+      C_CHECK(yukiconnector_c_enumerate_image_symbols(
+                  &view,
+                  YUKIIHOOK_C_RESOLVE_DYNSYM | YUKIIHOOK_C_RESOLVE_SYMTAB |
+                      YUKIIHOOK_C_RESOLVE_DEBUGDATA | YUKIIHOOK_C_RESOLVE_NO_CACHE,
+                  visit_c_host_sym_cb, &enum_st, &resolve_err) == YUKICONNECTOR_C_OK &&
+              enum_st.found == 1 && enum_st.count >= 1U);
+    } else {
+      yukiconnector_c_error_info_init(&resolve_err);
+      C_CHECK(yukiconnector_c_enumerate_image_symbols(
+                  &view, YUKIIHOOK_C_RESOLVE_SYMTAB, visit_c_host_sym_cb, &enum_st, &resolve_err) ==
+                  YUKICONNECTOR_C_FEATURE_DISABLED &&
+              resolve_err.source == YUKICONNECTOR_C_SOURCE_IHOOK);
+    }
   }
 #endif
 

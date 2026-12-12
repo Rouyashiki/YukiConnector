@@ -29,9 +29,30 @@ All supported Android ABIs can install into the same prefix. Exported targets,
 | `YUKICONNECTOR_LTO` | `OFF` | Enable Full LTO for Release builds (propagated to `YukiPLT`) |
 | `YUKICONNECTOR_STEALTH_EMBED` | `OFF` | Configure static embedded profile for self-unmapping hosts (`PT_TLS == 0`, zero extra `pthread_key_create` / `pthread_atfork`, `LITE` `YukiIhook` default, no stack protector) |
 | `YUKICONNECTOR_IHOOK_PROFILE` | `FULL` (`LITE` when `STEALTH_EMBED=ON`) | `YukiIhook` feature profile (`FULL`, `CORE`, `LITE`) when built from source |
+| `YUKICONNECTOR_IHOOK_SYMBOL_RESOLVER` | `AUTO` | Override `YukiIhook` read-only ELF symbol resolver/enumeration (`AUTO`, `ON`, `OFF`) when built from source |
+| `YUKICONNECTOR_IHOOK_DEBUGDATA_XZ` | `AUTO` | Override `YukiIhook` `.gnu_debugdata` XZ decompression (`AUTO`, `ON`, `OFF`) when built from source |
 | `YUKICONNECTOR_ENABLE_RAW_ATFORK` | `ON` (`OFF` when `STEALTH_EMBED=ON`) | Allow `pthread_atfork` registration in native fork mode |
 | `YUKICONNECTOR_SYSTEM_PHDR_ITERATOR` | `""` | Custom `dl_iterate_phdr`-compatible C identifier propagated to `YukiConnector`, `YukiPLT`, and `YukiIhook` |
 | `YUKICONNECTOR_WERROR` | `${PROJECT_IS_TOP_LEVEL}` | Treat compiler warnings as errors |
+
+For a source build, `AUTO` uses the selected profile and any explicit
+`YUKIIHOOK_ENABLE_SYMBOL_RESOLVER` or `YUKIIHOOK_ENABLE_DEBUGDATA_XZ` settings.
+Setting the corresponding Connector option to `ON` or `OFF` temporarily overrides
+that choice. Switching back to `AUTO` in the same build directory restores it.
+YukiIhook still enables the resolver when symbol hooks are enabled and disables
+XZ when the resolver is disabled.
+
+Older Connector builds wrote these overrides directly into YukiIhook's cache.
+To restore profile defaults after upgrading, select `AUTO` and pass
+`-UYUKIIHOOK_ENABLE_SYMBOL_RESOLVER` or `-UYUKIIHOOK_ENABLE_DEBUGDATA_XZ` for
+each setting you want to reset. Other explicit settings remain in effect.
+
+Every YukiIhook source tree or installed package must declare
+`yukiihook_c_enumerate_image_symbols`, including with both options at `AUTO`.
+Configuration checks the selected header because older packages share the
+same version number. Use a matching header and library from the pinned
+submodule or a newer compatible SDK. Explicit Connector overrides also
+require support for parent options.
 
 Component source discovery checks an existing CMake target first, then an
 explicit `YUKICONNECTOR_<COMPONENT>_SOURCE_DIR` cache path,

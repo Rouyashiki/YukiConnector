@@ -475,7 +475,8 @@ struct TrackedImageTable {
 
 [[nodiscard]] bool lookup_private_image_symbol(yukilinker_c_runtime* rt, yukilinker_c_image_id id,
                                                const char* sym_name, void** out_addr,
-                                               size_t* out_size) noexcept;
+                                               size_t* out_size,
+                                               bool acquire_lease = true) noexcept;
 
 [[nodiscard]] bool match_library_name(const char* candidate_path, const char* query_name) noexcept;
 

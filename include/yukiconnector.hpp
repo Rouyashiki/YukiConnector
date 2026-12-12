@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <type_traits>
 #include <utility>
 
@@ -599,6 +600,43 @@ template <
                                              &c_err);
   out.error = ErrorInfo::from_c(c_err);
   return out;
+}
+
+[[nodiscard]] inline ErrorInfo enumerate_image_symbols(
+    const yukiihook_c_image_view& view, yukiihook_c_symbol_visit_fn visitor,
+    void* user_data = nullptr, uint32_t resolve_flags = YUKIIHOOK_C_RESOLVE_DYNSYM) noexcept {
+  yukiconnector_c_error_info c_err{};
+  yukiconnector_c_error_info_init(&c_err);
+  (void)yukiconnector_c_enumerate_image_symbols(&view, resolve_flags, visitor, user_data, &c_err);
+  return ErrorInfo::from_c(c_err);
+}
+
+template <typename Fn,
+          std::enable_if_t<!std::is_convertible_v<std::decay_t<Fn>, yukiihook_c_symbol_visit_fn>,
+                           int> = 0>
+[[nodiscard]] inline ErrorInfo enumerate_image_symbols(
+    const yukiihook_c_image_view& view, Fn&& visitor,
+    uint32_t resolve_flags = YUKIIHOOK_C_RESOLVE_DYNSYM) noexcept {
+  static_assert(std::is_nothrow_invocable_r_v<bool, Fn&, const yukiihook_c_symbol_info&,
+                                              const char*, const char*>,
+                "enumerate_image_symbols visitor must be noexcept and return bool");
+  struct Thunk {
+    std::remove_reference_t<Fn>* fn;
+  } ctx{std::addressof(visitor)};
+  yukiconnector_c_error_info c_err{};
+  yukiconnector_c_error_info_init(&c_err);
+  (void)yukiconnector_c_enumerate_image_symbols(
+      &view, resolve_flags,
+      [](const yukiihook_c_symbol_info* info, const char* name, const char* ver,
+         void* raw) noexcept -> int {
+        auto* c = static_cast<Thunk*>(raw);
+        // Match the implicit conversion checked by is_nothrow_invocable_r.
+        const bool visit_next =
+            (*c->fn)(*info, name != nullptr ? name : "", ver != nullptr ? ver : "");
+        return visit_next ? 0 : 1;
+      },
+      &ctx, &c_err);
+  return ErrorInfo::from_c(c_err);
 }
 #endif  // YUKICONNECTOR_HAS_IHOOK
 

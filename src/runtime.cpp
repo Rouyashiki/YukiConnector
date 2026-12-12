@@ -1873,7 +1873,8 @@ extern "C" int32_t yukiconnector_c_resolve_symbol(yukiconnector_c_runtime* rt, c
       }
       void* found_addr = nullptr;
       size_t found_sz = 0U;
-      if (lookup_private_image_symbol(linker, rec.id, sym_name, &found_addr, &found_sz)) {
+      if (lookup_private_image_symbol(linker, rec.id, sym_name, &found_addr, &found_sz,
+                                      !rt->provider_core.table.in_observer_on_current_thread())) {
         std::free(heap_tr);
         *out_addr = found_addr;
         if (out_size != nullptr) *out_size = found_sz;
