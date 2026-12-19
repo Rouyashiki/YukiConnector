@@ -14,6 +14,8 @@ set(YUKICONNECTOR_SOURCES
   "${CMAKE_CURRENT_LIST_DIR}/../src/linker_ihook.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/../src/plt_ihook.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/../src/ihook_api.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/../src/stealth_session.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/../src/system_unwind.cpp"
 )
 
 # Keep host translation units independent when sources share a target.

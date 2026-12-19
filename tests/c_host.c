@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Rouyashiki <https://rouyashiki.org>
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <link.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,7 +18,7 @@
 
 #include "yukiconnector.h"
 
-#if YUKICONNECTOR_HAS_IHOOK && !defined(YUKICONNECTOR_TEST_SHARED)
+#if (YUKICONNECTOR_HAS_IHOOK || YUKICONNECTOR_HAS_PLT) && !defined(YUKICONNECTOR_TEST_SHARED)
 extern int yukiconnector_test_file_backed_add(int a, int b);
 #endif
 
@@ -159,13 +167,590 @@ __attribute__((noinline)) static int c_inline_repl_add(int a, int b) {
 #endif
 #endif
 
+#if YUKICONNECTOR_HAS_PLT
+static int g_c_unwind_phdr_calls = 0;
+static int g_c_unwind_log_calls = 0;
+
+static int c_unwind_phdr_replacement(int (*callback)(struct dl_phdr_info*, size_t, void*),
+                                     void* data) {
+  ++g_c_unwind_phdr_calls;
+  return dl_iterate_phdr(callback, data);
+}
+
+static void c_unwind_log_cb(void* user, int level, const char* msg) {
+  (void)level;
+  (void)msg;
+  int* calls = (int*)user;
+  if (calls != NULL) (*calls)++;
+}
+
+#if !defined(YUKICONNECTOR_TEST_SHARED)
+typedef struct {
+  int next_seq;
+  int prepare_seq;
+  int after_parent_seq;
+  int after_child_seq;
+  int post_child_seq;
+  int post_child_retirement_ready;
+  int fail_prepare;
+} CStealthForkProbe;
+
+static int c_stealth_fork_prepare(void* user) {
+  CStealthForkProbe* st = (CStealthForkProbe*)user;
+  st->prepare_seq = ++st->next_seq;
+  return st->fail_prepare ? 0 : 1;
+}
+
+static void c_stealth_fork_after_parent(void* user) {
+  CStealthForkProbe* st = (CStealthForkProbe*)user;
+  st->after_parent_seq = ++st->next_seq;
+}
+
+static void c_stealth_fork_after_child(void* user) {
+  CStealthForkProbe* st = (CStealthForkProbe*)user;
+  st->after_child_seq = ++st->next_seq;
+}
+
+static void c_stealth_fork_post_child(void* user) {
+  CStealthForkProbe* st = (CStealthForkProbe*)user;
+  st->post_child_seq = ++st->next_seq;
+  st->post_child_retirement_ready = yukiconnector_c_stealth_retirement_window_ready(0);
+}
+
+struct CUnwindForkRaceCtx {
+  int stop;
+  int call_runtime_trim;
+};
+
+static void* c_unwind_fork_race_worker(void* arg) {
+  struct CUnwindForkRaceCtx* ctx = (struct CUnwindForkRaceCtx*)arg;
+  while (__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE) == 0) {
+    int pending = 0;
+    yukiconnector_c_stealth_set_recovery(&pending, 1);
+    yukiconnector_c_stealth_set_recovery(&pending, 0);
+    yukiconnector_c_unwind_bridge_configure(NULL);
+    yukiconnector_c_unwind_bridge_trim_idle_storage();
+    if (ctx->call_runtime_trim != 0) {
+      (void)yukiconnector_c_trim_idle_storage(NULL);
+    }
+  }
+  return NULL;
+}
+
+static void test_c_unwind_fork_and_recovery_concurrency(void) {
+  yukiconnector_c_config cfg;
+  yukiconnector_c_config_init(&cfg);
+  cfg.flags = YUKICONNECTOR_C_MANAGE_NONE;
+  yukiconnector_c_runtime* rt = NULL;
+  yukiconnector_c_error_info err;
+  yukiconnector_c_error_info_init(&err);
+  C_CHECK(yukiconnector_c_create(&cfg, &rt, &err) == YUKICONNECTOR_C_OK && rt != NULL);
+
+  struct CUnwindForkRaceCtx ctx;
+  ctx.stop = 0;
+  ctx.call_runtime_trim = 0;
+  pthread_t worker;
+  C_CHECK(pthread_create(&worker, NULL, c_unwind_fork_race_worker, &ctx) == 0);
+
+  for (int i = 0; i < 8; ++i) {
+    (void)yukiconnector_c_stealth_recovery_pending();
+    C_CHECK(yukiconnector_c_prepare_fork(rt, &err) == YUKICONNECTOR_C_OK);
+    const pid_t pid = fork();
+    C_CHECK(pid >= 0);
+    if (pid == 0) {
+      if (yukiconnector_c_after_fork_child(rt, &err) != YUKICONNECTOR_C_OK) _exit(31);
+      if (yukiconnector_c_unwind_bridge_configure(NULL) != 1) _exit(32);
+      yukiconnector_c_unwind_bridge_trim_idle_storage();
+      if (yukiconnector_c_trim_idle_storage(NULL) != YUKICONNECTOR_C_OK) _exit(33);
+      _exit(0);
+    }
+    C_CHECK(yukiconnector_c_after_fork_parent(rt, &err) == YUKICONNECTOR_C_OK);
+    int st = 0;
+    C_CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  }
+
+  __atomic_store_n(&ctx.stop, 1, __ATOMIC_RELEASE);
+  C_CHECK(pthread_join(worker, NULL) == 0);
+  C_CHECK(yukiconnector_c_stealth_recovery_pending() == 0);
+
+  if (yukiconnector_c_enable_atfork(rt, NULL, &err) == YUKICONNECTOR_C_OK) {
+    ctx.stop = 0;
+    ctx.call_runtime_trim = 1;
+    C_CHECK(pthread_create(&worker, NULL, c_unwind_fork_race_worker, &ctx) == 0);
+    for (int i = 0; i < 8; ++i) {
+      (void)yukiconnector_c_stealth_recovery_pending();
+      const pid_t pid = fork();
+      C_CHECK(pid >= 0);
+      if (pid == 0) {
+        if (yukiconnector_c_unwind_bridge_configure(NULL) != 1) _exit(34);
+        yukiconnector_c_unwind_bridge_trim_idle_storage();
+        const int32_t trc = yukiconnector_c_trim_idle_storage(NULL);
+        if (trc != YUKICONNECTOR_C_OK && trc != YUKICONNECTOR_C_INVALID_ARGUMENT) _exit(35);
+        _exit(0);
+      }
+      int st = 0;
+      C_CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+    __atomic_store_n(&ctx.stop, 1, __ATOMIC_RELEASE);
+    C_CHECK(pthread_join(worker, NULL) == 0);
+    C_CHECK(yukiconnector_c_stealth_recovery_pending() == 0);
+    C_CHECK(yukiconnector_c_disable_atfork(rt, &err) == YUKICONNECTOR_C_OK);
+  }
+
+  C_CHECK(yukiconnector_c_destroy(rt, &err) == YUKICONNECTOR_C_OK);
+}
+
+struct CExtDrainCtx {
+  int ready;
+  int entered;
+  int owner;
+  int err;
+  int release;
+};
+
+static void* c_ext_drain_worker(void* arg) {
+  struct CExtDrainCtx* ctx = (struct CExtDrainCtx*)arg;
+  ctx->entered = yukiconnector_c_stealth_external_enter(5000U, &ctx->owner, &ctx->err);
+  __atomic_store_n(&ctx->ready, 1, __ATOMIC_RELEASE);
+  while (!__atomic_load_n(&ctx->release, __ATOMIC_ACQUIRE)) {
+    usleep(1000);
+  }
+  if (ctx->owner != 0) yukiconnector_c_stealth_external_leave(ctx->owner);
+  return NULL;
+}
+
+static yukiconnector_c_fork_callbacks g_c_disp_cbs;
+static int c_disp_sub(void* ctx, const yukiconnector_c_fork_callbacks* cbs, uint64_t* token) {
+  (void)ctx;
+  g_c_disp_cbs = *cbs;
+  *token = 42U;
+  return 0;
+}
+static int c_disp_unsub(void* ctx, uint64_t token) {
+  (void)ctx;
+  (void)token;
+  memset(&g_c_disp_cbs, 0, sizeof(g_c_disp_cbs));
+  return 0;
+}
+
+struct CExtHoldCtx {
+  int ready;
+  int entered;
+  int owner;
+  int err;
+  int release;
+};
+
+static void* c_ext_hold_worker(void* opaque) {
+  struct CExtHoldCtx* c = (struct CExtHoldCtx*)opaque;
+  c->entered = yukiconnector_c_stealth_external_enter(1000U, &c->owner, &c->err);
+  __atomic_store_n(&c->ready, 1, __ATOMIC_RELEASE);
+  while (!__atomic_load_n(&c->release, __ATOMIC_ACQUIRE)) {
+    usleep(1000);
+  }
+  if (c->owner != 0) yukiconnector_c_stealth_external_leave(c->owner);
+  return NULL;
+}
+
+static void* c_ext_try_worker(void* opaque) {
+  struct CExtHoldCtx* c = (struct CExtHoldCtx*)opaque;
+  c->entered = yukiconnector_c_stealth_external_enter(0U, &c->owner, &c->err);
+  return NULL;
+}
+
+static void* c_open_dlopen_target(void) {
+  void* h = dlopen("libyukiconnector_dlopen_target.so", RTLD_NOW);
+  if (h != NULL) return h;
+  h = dlopen("./libyukiconnector_dlopen_target.so", RTLD_NOW);
+  if (h != NULL) return h;
+  char exe_path[512];
+  const ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1U);
+  if (len > 0) {
+    exe_path[len] = '\0';
+    char* slash = strrchr(exe_path, '/');
+    if (slash != NULL) {
+      *slash = '\0';
+      char cand[768];
+      if (snprintf(cand, sizeof(cand), "%s/libyukiconnector_dlopen_target.so", exe_path) > 0) {
+        return dlopen(cand, RTLD_NOW);
+      }
+    }
+  }
+  return NULL;
+}
+
+static void test_c_ext_drain_and_managed_fork_unwind(void) {
+  /* [P0-2]: retirement_window_ready and shutdown refuse while ExternalScope is draining. */
+  C_CHECK(yukiconnector_c_stealth_operation_enter(YUKICONNECTOR_C_STEALTH_RETIRE) == 1);
+  struct CExtDrainCtx dctx;
+  memset(&dctx, 0, sizeof(dctx));
+  pthread_t ext_thr;
+  C_CHECK(pthread_create(&ext_thr, NULL, c_ext_drain_worker, &dctx) == 0);
+  int saw_blocked = 0;
+  for (int i = 0; i < 500; ++i) {
+    if (yukiconnector_c_stealth_retirement_window_ready(0) == 0) {
+      saw_blocked = 1;
+      break;
+    }
+    usleep(1000);
+  }
+  C_CHECK(saw_blocked == 1);
+  C_CHECK(yukiconnector_c_stealth_shutdown(NULL, 0) == 0);
+  yukiconnector_c_stealth_operation_leave();
+  while (!__atomic_load_n(&dctx.ready, __ATOMIC_ACQUIRE)) {
+    usleep(1000);
+  }
+  C_CHECK(dctx.entered == 1 && dctx.owner == 1 && dctx.err == 0);
+  /* Cross-thread leave must not clear another thread's active external scope. */
+  yukiconnector_c_stealth_external_leave(1);
+  C_CHECK(yukiconnector_c_stealth_retirement_window_ready(0) == 0);
+  __atomic_store_n(&dctx.release, 1, __ATOMIC_RELEASE);
+  C_CHECK(pthread_join(ext_thr, NULL) == 0);
+  C_CHECK(yukiconnector_c_stealth_retirement_window_ready(0) == 1);
+
+  /* [P1-4]: managed fork children (manual, pthread_atfork, custom dispatcher) adopt
+   * stealth_session, while unmanaged raw fork keeps ECHILD rejection. */
+  yukiconnector_c_unwind_bridge_config ucfg;
+  memset(&ucfg, 0, sizeof(ucfg));
+  ucfg.struct_size = (uint32_t)sizeof(ucfg);
+  ucfg.iterate_phdr_replacement = (void*)(uintptr_t)&c_unwind_phdr_replacement;
+  C_CHECK(yukiconnector_c_unwind_bridge_configure(&ucfg) == 1);
+
+  yukiconnector_c_config cfg;
+  yukiconnector_c_config_init(&cfg);
+  cfg.flags = YUKICONNECTOR_C_MANAGE_NONE;
+  yukiconnector_c_runtime* rt = NULL;
+  yukiconnector_c_error_info err;
+  yukiconnector_c_error_info_init(&err);
+  C_CHECK(yukiconnector_c_create(&cfg, &rt, &err) == YUKICONNECTOR_C_OK && rt != NULL);
+
+  void* dlh = c_open_dlopen_target();
+  C_CHECK(dlh != NULL);
+  void* probe_sym = dlsym(dlh, "yukiconnector_dlopen_probe_phdr");
+  C_CHECK(probe_sym != NULL);
+
+  yukiconnector_c_unwind_binding b;
+  C_CHECK(yukiconnector_c_unwind_bridge_attach(probe_sym, &b) == 1 && b.count >= 1U);
+
+  /* Unmanaged raw fork must reject child operations with ECHILD. */
+  const pid_t raw_child = fork();
+  C_CHECK(raw_child >= 0);
+  if (raw_child == 0) {
+    int ro = 0, re = 0;
+    if (yukiconnector_c_stealth_external_enter(1000U, &ro, &re) != 0 || re != ECHILD) _exit(40);
+    yukiconnector_c_unwind_binding tmp_b;
+    if (yukiconnector_c_unwind_bridge_attach(probe_sym, &tmp_b) != 0) _exit(41);
+    if (yukiconnector_c_unwind_bridge_recover() != 0) _exit(42);
+    yukiconnector_c_unwind_binding cb = b;
+    if (yukiconnector_c_unwind_bridge_detach(&cb) != 0) _exit(43);
+    _exit(0);
+  }
+  int st = 0;
+  C_CHECK(waitpid(raw_child, &st, 0) == raw_child && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+  /* 1. Manual prepare_fork / after_fork_child. */
+  C_CHECK(yukiconnector_c_prepare_fork(rt, &err) == YUKICONNECTOR_C_OK);
+  const pid_t m_child = fork();
+  C_CHECK(m_child >= 0);
+  if (m_child == 0) {
+    if (yukiconnector_c_after_fork_child(rt, &err) != YUKICONNECTOR_C_OK) _exit(42);
+    yukiconnector_c_unwind_binding cb = b;
+    if (yukiconnector_c_unwind_bridge_detach(&cb) != 1) _exit(43);
+    if (yukiconnector_c_unwind_bridge_attach(probe_sym, &cb) != 1 || cb.count < 1U) _exit(44);
+    if (yukiconnector_c_unwind_bridge_detach(&cb) != 1) _exit(45);
+    if (yukiconnector_c_unwind_bridge_recover() != 1) _exit(46);
+    _exit(0);
+  }
+  C_CHECK(yukiconnector_c_after_fork_parent(rt, &err) == YUKICONNECTOR_C_OK);
+  C_CHECK(waitpid(m_child, &st, 0) == m_child && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+  /* 2. Native pthread_atfork (enable_atfork(rt, NULL)). */
+  if (yukiconnector_c_enable_atfork(rt, NULL, &err) == YUKICONNECTOR_C_OK) {
+    const pid_t a_child = fork();
+    C_CHECK(a_child >= 0);
+    if (a_child == 0) {
+      yukiconnector_c_unwind_binding cb = b;
+      if (yukiconnector_c_unwind_bridge_detach(&cb) != 1) _exit(47);
+      if (yukiconnector_c_unwind_bridge_attach(probe_sym, &cb) != 1 || cb.count < 1U) _exit(48);
+      if (yukiconnector_c_unwind_bridge_detach(&cb) != 1) _exit(49);
+      if (yukiconnector_c_unwind_bridge_recover() != 1) _exit(50);
+      _exit(0);
+    }
+    C_CHECK(waitpid(a_child, &st, 0) == a_child && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    C_CHECK(yukiconnector_c_disable_atfork(rt, &err) == YUKICONNECTOR_C_OK);
+  }
+
+  /* 3. Custom host fork_dispatcher. */
+  yukiconnector_c_fork_dispatcher disp;
+  memset(&disp, 0, sizeof(disp));
+  disp.struct_size = (uint32_t)sizeof(disp);
+  disp.subscribe = c_disp_sub;
+  disp.unsubscribe_and_drain = c_disp_unsub;
+  C_CHECK(yukiconnector_c_enable_atfork(rt, &disp, &err) == YUKICONNECTOR_C_OK);
+  g_c_disp_cbs.prepare(g_c_disp_cbs.context);
+  const pid_t d_child = fork();
+  C_CHECK(d_child >= 0);
+  if (d_child == 0) {
+    g_c_disp_cbs.child(g_c_disp_cbs.context);
+    yukiconnector_c_unwind_binding cb = b;
+    if (yukiconnector_c_unwind_bridge_detach(&cb) != 1) _exit(51);
+    if (yukiconnector_c_unwind_bridge_attach(probe_sym, &cb) != 1 || cb.count < 1U) _exit(52);
+    if (yukiconnector_c_unwind_bridge_detach(&cb) != 1) _exit(53);
+    if (yukiconnector_c_unwind_bridge_recover() != 1) _exit(54);
+    _exit(0);
+  }
+  g_c_disp_cbs.parent(g_c_disp_cbs.context);
+  C_CHECK(waitpid(d_child, &st, 0) == d_child && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+  /* [P1-6]: stale parent ExternalScope leave in managed child must not clear worker scope. */
+  int p_owner = 0, p_err = 0;
+  C_CHECK(yukiconnector_c_stealth_external_enter(1000U, &p_owner, &p_err) == 1 && p_owner == 1);
+  g_c_disp_cbs.prepare(g_c_disp_cbs.context);
+  const pid_t leave_child = fork();
+  C_CHECK(leave_child >= 0);
+  if (leave_child == 0) {
+    g_c_disp_cbs.child(g_c_disp_cbs.context);
+    struct CExtHoldCtx wctx;
+    memset(&wctx, 0, sizeof(wctx));
+    pthread_t wt;
+    if (pthread_create(&wt, NULL, c_ext_hold_worker, &wctx) != 0) _exit(55);
+    while (!__atomic_load_n(&wctx.ready, __ATOMIC_ACQUIRE)) usleep(1000);
+    if (wctx.entered != 1 || wctx.owner != 1) _exit(56);
+    yukiconnector_c_stealth_external_leave(p_owner);
+    int pr_owner = 0, pr_err = 0;
+    if (yukiconnector_c_stealth_external_enter(0U, &pr_owner, &pr_err) != 0 || pr_err != EBUSY) {
+      _exit(57);
+    }
+    __atomic_store_n(&wctx.release, 1, __ATOMIC_RELEASE);
+    if (pthread_join(wt, NULL) != 0) _exit(58);
+    _exit(0);
+  }
+  g_c_disp_cbs.parent(g_c_disp_cbs.context);
+  C_CHECK(waitpid(leave_child, &st, 0) == leave_child && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  yukiconnector_c_stealth_external_leave(p_owner);
+
+  /* [P1-7]: un-prepared child callback failing fork_ready must not adopt stealth_session. */
+  const pid_t rej_child = fork();
+  C_CHECK(rej_child >= 0);
+  if (rej_child == 0) {
+    g_c_disp_cbs.child(g_c_disp_cbs.context);
+    int ro = 0, re = 0;
+    if (yukiconnector_c_fork_ready(rt, NULL) == YUKICONNECTOR_C_OK) _exit(59);
+    if (yukiconnector_c_stealth_external_enter(1000U, &ro, &re) != 0 || re != ECHILD) _exit(60);
+    if (yukiconnector_c_stealth_retirement_window_ready(0) != 0) _exit(61);
+    _exit(0);
+  }
+  C_CHECK(waitpid(rej_child, &st, 0) == rej_child && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  C_CHECK(yukiconnector_c_disable_atfork(rt, &err) == YUKICONNECTOR_C_OK);
+
+  C_CHECK(yukiconnector_c_unwind_bridge_detach(&b) == 1);
+  C_CHECK(dlclose(dlh) == 0);
+  C_CHECK(yukiconnector_c_unwind_bridge_configure(NULL) == 1);
+  C_CHECK(yukiconnector_c_destroy(rt, &err) == YUKICONNECTOR_C_OK);
+}
+
+static void test_c_stealth_fork_and_seal_in_child(void) {
+  const pid_t child = fork();
+  C_CHECK(child >= 0);
+  if (child == 0) {
+    yukiconnector_c_config cfg;
+    yukiconnector_c_config_init(&cfg);
+    cfg.flags = YUKICONNECTOR_C_MANAGE_NONE;
+    yukiconnector_c_runtime* rt = NULL;
+    yukiconnector_c_error_info err;
+    yukiconnector_c_error_info_init(&err);
+    C_CHECK(yukiconnector_c_create(&cfg, &rt, &err) == YUKICONNECTOR_C_OK && rt != NULL);
+
+    CStealthForkProbe bad_probe;
+    memset(&bad_probe, 0, sizeof(bad_probe));
+    bad_probe.fail_prepare = 1;
+    yukiconnector_c_stealth_fork_hooks bad_hooks;
+    memset(&bad_hooks, 0, sizeof(bad_hooks));
+    bad_hooks.struct_size = (uint32_t)sizeof(bad_hooks);
+    bad_hooks.user = &bad_probe;
+    bad_hooks.prepare = c_stealth_fork_prepare;
+    bad_hooks.after_parent = c_stealth_fork_after_parent;
+    bad_hooks.after_child = c_stealth_fork_after_child;
+    bad_hooks.post_child_callbacks = c_stealth_fork_post_child;
+    errno = 0;
+    C_CHECK(yukiconnector_c_stealth_fork(NULL, fork, NULL) == -1 && errno == EINVAL);
+    errno = 0;
+    C_CHECK(yukiconnector_c_stealth_fork(rt, NULL, NULL) == -1 && errno == EINVAL);
+    errno = 0;
+    C_CHECK(yukiconnector_c_stealth_fork(rt, fork, &bad_hooks) == -1 && errno == EBUSY);
+    C_CHECK(bad_probe.prepare_seq == 1 && bad_probe.after_parent_seq == 0 &&
+            bad_probe.after_child_seq == 0 && bad_probe.post_child_seq == 0);
+
+    CStealthForkProbe probe;
+    memset(&probe, 0, sizeof(probe));
+    yukiconnector_c_stealth_fork_hooks hooks;
+    memset(&hooks, 0, sizeof(hooks));
+    hooks.struct_size = (uint32_t)sizeof(hooks);
+    hooks.user = &probe;
+    hooks.prepare = c_stealth_fork_prepare;
+    hooks.after_parent = c_stealth_fork_after_parent;
+    hooks.after_child = c_stealth_fork_after_child;
+    hooks.post_child_callbacks = c_stealth_fork_post_child;
+    const pid_t gc = yukiconnector_c_stealth_fork(rt, fork, &hooks);
+    C_CHECK(gc >= 0);
+    if (gc == 0) {
+      C_CHECK(probe.prepare_seq == 1 && probe.after_child_seq == 2 && probe.post_child_seq == 3 &&
+              probe.post_child_retirement_ready == 1 && probe.after_parent_seq == 0);
+      C_CHECK(yukiconnector_c_stealth_cache_window_active() == 1);
+      yukiconnector_c_stealth_invalidate_fork_cache();
+      C_CHECK(yukiconnector_c_stealth_cache_window_active() == 0);
+      _exit(0);
+    }
+    C_CHECK(probe.prepare_seq == 1 && probe.after_parent_seq == 2 && probe.after_child_seq == 0 &&
+            probe.post_child_seq == 0);
+    int st = 0;
+    C_CHECK(waitpid(gc, &st, 0) == gc && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+    /* [P0-2]: stealth_fork while holding ExternalScope must preserve it in child. */
+    int hold_owner = 0, hold_err = 0;
+    C_CHECK(yukiconnector_c_stealth_external_enter(1000U, &hold_owner, &hold_err) == 1 &&
+            hold_owner == 1);
+    const pid_t ext_gc = yukiconnector_c_stealth_fork(rt, fork, NULL);
+    C_CHECK(ext_gc >= 0);
+    if (ext_gc == 0) {
+      if (yukiconnector_c_stealth_cache_window_active() != 0) _exit(62);
+      if (yukiconnector_c_stealth_retirement_window_ready(0) != 0) _exit(63);
+      int nested_owner = 0, nested_err = 0;
+      if (yukiconnector_c_stealth_external_enter(1000U, &nested_owner, &nested_err) != 1 ||
+          nested_owner != 0 || nested_err != 0) {
+        _exit(64);
+      }
+      yukiconnector_c_stealth_external_leave(hold_owner);
+      if (yukiconnector_c_stealth_retirement_window_ready(0) != 1) _exit(65);
+      _exit(0);
+    }
+    C_CHECK(waitpid(ext_gc, &st, 0) == ext_gc && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+    const pid_t ext_gc2 = yukiconnector_c_stealth_fork(rt, fork, NULL);
+    C_CHECK(ext_gc2 >= 0);
+    if (ext_gc2 == 0) {
+      if (yukiconnector_c_stealth_cache_window_active() != 0) _exit(66);
+      struct CExtHoldCtx tctx;
+      memset(&tctx, 0, sizeof(tctx));
+      pthread_t tt;
+      if (pthread_create(&tt, NULL, c_ext_try_worker, &tctx) != 0) _exit(67);
+      if (pthread_join(tt, NULL) != 0) _exit(68);
+      if (tctx.entered != 0 || tctx.err != EBUSY) _exit(69);
+      if (yukiconnector_c_stealth_dispatch_allowed() != 0) _exit(70);
+      _exit(0);
+    }
+    C_CHECK(waitpid(ext_gc2, &st, 0) == ext_gc2 && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    yukiconnector_c_stealth_external_leave(hold_owner);
+
+    C_CHECK(yukiconnector_c_stealth_shutdown(rt, 1) == 1);
+
+    test_c_ext_drain_and_managed_fork_unwind();
+    test_c_unwind_fork_and_recovery_concurrency();
+
+    C_CHECK(yukiconnector_c_stealth_operation_enter(YUKICONNECTOR_C_STEALTH_INSTALL) == 1);
+    yukiconnector_c_stealth_operation_seal();
+    yukiconnector_c_stealth_operation_leave();
+    C_CHECK(yukiconnector_c_stealth_operation_enter(YUKICONNECTOR_C_STEALTH_INSTALL) == 0);
+    C_CHECK(yukiconnector_c_stealth_operation_enter(YUKICONNECTOR_C_STEALTH_RETIRE) == 1);
+    yukiconnector_c_stealth_operation_leave();
+
+    int ext_owner = 0;
+    int ext_err = 0;
+    C_CHECK(yukiconnector_c_stealth_external_enter(1000U, &ext_owner, &ext_err) == 0 &&
+            ext_owner == 0 && ext_err == ECANCELED);
+    C_CHECK(yukiconnector_c_stealth_dispatch_allowed() == 0);
+    _exit(0);
+  }
+  int status = 0;
+  C_CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
+
+static void test_c_stealth_and_unwind(void) {
+  C_CHECK(yukiconnector_c_stealth_dispatch_allowed() == 1);
+  C_CHECK(yukiconnector_c_stealth_operation_enter(99U) == 0);
+  C_CHECK(yukiconnector_c_stealth_operation_enter(YUKICONNECTOR_C_STEALTH_INSTALL) == 1);
+  C_CHECK(yukiconnector_c_stealth_operation_enter(YUKICONNECTOR_C_STEALTH_INSTALL) == 0);
+  yukiconnector_c_stealth_operation_leave();
+
+  int recovery = 0;
+  yukiconnector_c_stealth_set_recovery(&recovery, 1);
+  C_CHECK(recovery == 1 && yukiconnector_c_stealth_recovery_pending() == 1);
+  C_CHECK(yukiconnector_c_stealth_operation_enter(YUKICONNECTOR_C_STEALTH_INSTALL) == 0);
+  C_CHECK(yukiconnector_c_stealth_operation_enter(YUKICONNECTOR_C_STEALTH_RECOVER) == 1);
+  yukiconnector_c_stealth_operation_leave();
+  yukiconnector_c_stealth_set_recovery(&recovery, 0);
+  C_CHECK(recovery == 0 && yukiconnector_c_stealth_recovery_pending() == 0);
+
+  int ext_owner1 = 0;
+  int ext_err1 = 0;
+  C_CHECK(yukiconnector_c_stealth_external_enter(1000U, &ext_owner1, &ext_err1) == 1 &&
+          ext_owner1 == 1 && ext_err1 == 0);
+  int ext_owner2 = 0;
+  int ext_err2 = 0;
+  C_CHECK(yukiconnector_c_stealth_external_enter(1000U, &ext_owner2, &ext_err2) == 1 &&
+          ext_owner2 == 0 && ext_err2 == 0);
+  C_CHECK(yukiconnector_c_stealth_operation_enter(YUKICONNECTOR_C_STEALTH_INSTALL) == 1);
+  yukiconnector_c_stealth_operation_leave();
+  yukiconnector_c_stealth_external_leave(ext_owner2);
+  yukiconnector_c_stealth_external_leave(ext_owner1);
+
+  yukiplt_c_error plt_err;
+  memset(&plt_err, 0, sizeof(plt_err));
+  C_CHECK(yukiconnector_c_stealth_capture_maps(&plt_err) == YUKICONNECTOR_C_OK &&
+          plt_err.code == YUKIPLT_C_SUCCESS);
+  C_CHECK(yukiconnector_c_stealth_cache_window_active() == 0);
+  C_CHECK(yukiconnector_c_stealth_maps_cache_opaque() != NULL);
+  C_CHECK(yukiconnector_c_stealth_retirement_window_ready(0) == 1);
+  C_CHECK(yukiconnector_c_stealth_underlying_fork() == NULL);
+  yukiconnector_c_stealth_set_underlying_fork(fork);
+  C_CHECK(yukiconnector_c_stealth_underlying_fork() == fork);
+  yukiconnector_c_stealth_set_underlying_fork(NULL);
+
+  yukiconnector_c_unwind_bridge_config bad_cfg;
+  memset(&bad_cfg, 0, sizeof(bad_cfg));
+  bad_cfg.struct_size = 1U;
+  C_CHECK(yukiconnector_c_unwind_bridge_configure(&bad_cfg) == 0);
+
+  yukiconnector_c_unwind_bridge_config cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.struct_size = (uint32_t)sizeof(cfg);
+  cfg.iterate_phdr_replacement = (void*)(uintptr_t)&c_unwind_phdr_replacement;
+  cfg.log = c_unwind_log_cb;
+  cfg.log_user = &g_c_unwind_log_calls;
+  C_CHECK(yukiconnector_c_unwind_bridge_configure(&cfg) == 1);
+
+  yukiconnector_c_unwind_binding b;
+  C_CHECK(yukiconnector_c_unwind_bridge_attach(NULL, &b) == 0);
+#if !defined(YUKICONNECTOR_TEST_SHARED)
+  C_CHECK(yukiconnector_c_unwind_bridge_attach(
+              (const void*)(uintptr_t)&yukiconnector_test_file_backed_add, &b) == 1);
+  C_CHECK(yukiconnector_c_unwind_bridge_detach(&b) == 1);
+#endif
+  C_CHECK(yukiconnector_c_unwind_bridge_has_active_hooks() == 0);
+  C_CHECK(yukiconnector_c_unwind_bridge_recover() == 1);
+  C_CHECK(yukiconnector_c_trim_idle_storage(NULL) == YUKICONNECTOR_C_OK);
+  C_CHECK(yukiconnector_c_unwind_bridge_configure(NULL) == 1);
+}
+#endif
+
 static int run_c_host_checks(void) {
   C_CHECK(yukiconnector_c_abi_version() == YUKICONNECTOR_C_ABI_VERSION);
   C_CHECK(yukiconnector_c_has_feature(YUKICONNECTOR_C_FEATURE_LINKER) == YUKICONNECTOR_HAS_LINKER);
   C_CHECK(yukiconnector_c_has_feature(YUKICONNECTOR_C_FEATURE_PLT) == YUKICONNECTOR_HAS_PLT);
   C_CHECK(yukiconnector_c_has_feature(YUKICONNECTOR_C_FEATURE_IHOOK) == YUKICONNECTOR_HAS_IHOOK);
   C_CHECK(yukiconnector_c_has_feature(YUKICONNECTOR_C_FEATURE_FORK_COORDINATOR) == 1);
+  C_CHECK(yukiconnector_c_has_feature(YUKICONNECTOR_C_FEATURE_STEALTH_SESSION) ==
+          YUKICONNECTOR_HAS_PLT);
+  C_CHECK(yukiconnector_c_has_feature(YUKICONNECTOR_C_FEATURE_UNWIND_BRIDGE) ==
+          YUKICONNECTOR_HAS_PLT);
   C_CHECK(strcmp(yukiconnector_c_status_name(YUKICONNECTOR_C_OK), "YUKICONNECTOR_C_OK") == 0);
+#if YUKICONNECTOR_HAS_PLT && !defined(YUKICONNECTOR_TEST_SHARED)
+  test_c_stealth_fork_and_seal_in_child();
+#endif
+#if YUKICONNECTOR_HAS_PLT
+  test_c_stealth_and_unwind();
+#endif
 
   void* borrowed_linker = NULL;
 #if YUKICONNECTOR_HAS_LINKER

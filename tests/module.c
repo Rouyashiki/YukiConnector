@@ -35,6 +35,7 @@ YC_EXPORT __attribute__((target("arm"))) int yukiconnector_test_a32_fn(int x) {
 
 #elif defined(YC_FIXTURE_MODULE)
 
+#include <link.h>
 #include <string.h>
 
 #if defined(__clang__)
@@ -74,6 +75,22 @@ YC_EXPORT int yukiconnector_dlopen_mul(int a, int b) {
   volatile int x = a;
   volatile int y = b;
   return x * y;
+}
+
+static int yukiconnector_dlopen_phdr_cb(struct dl_phdr_info* info, size_t size, void* data) {
+  int* count = (int*)data;
+  (void)info;
+  (void)size;
+  if (count != NULL) {
+    (*count)++;
+  }
+  return 0;
+}
+
+YC_EXPORT int yukiconnector_dlopen_probe_phdr(void) {
+  int count = 0;
+  (void)dl_iterate_phdr(yukiconnector_dlopen_phdr_cb, &count);
+  return count;
 }
 
 __attribute__((constructor)) static void yukiconnector_dlopen_ctor(void) {

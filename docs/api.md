@@ -9,7 +9,7 @@ and `-fno-rtti` compatibility.
 queries active compile-time and target capabilities (`FEATURE_LINKER`,
 `FEATURE_PLT`, `FEATURE_IHOOK`, `FEATURE_FORK_COORDINATOR`,
 `FEATURE_OBSERVER_MUX`, `FEATURE_RULE_DRIVER`, `FEATURE_PLT_CLOSURE`,
-`FEATURE_HYBRID_HOOK`).
+`FEATURE_HYBRID_HOOK`, `FEATURE_STEALTH_SESSION`, `FEATURE_UNWIND_BRIDGE`).
 
 ## Unified error model
 
@@ -44,7 +44,14 @@ from leaving the callback. Copy any strings needed beyond the callback.
 | PLT rule driver | `rule_driver_create`, `rule_driver_destroy`, `rule_driver_borrow_rules`, `rule_driver_add_rule`, `rule_driver_add_function_rule`, `rule_driver_add_closure_rule`, `rule_driver_remove_rule`, `rule_driver_refresh`, `rule_driver_release_image`, `rule_driver_prune_history`, `rule_driver_track_slot`, `rule_driver_untrack_slot` | `RuleDriver`, `RuleDriverView` |
 | Zero-`.text` PLT bridges | `plt_image_from_view`, `plt_install_closure*`, `plt_closure_load_original`, `plt_uninstall_closure`, `plt_abandon_closure`, `plt_chain_*`, `plt_listener_*` | `PltClosureHook`, `PltChain`, `PltListenerHub` |
 | PLT-first hybrid hook | `hybrid_install`, `hybrid_load_original`, `hybrid_uninstall`, `hybrid_abandon` | `HybridHook` |
+| Stealth session & managed fork | `stealth_operation_*`, `stealth_external_*`, `stealth_dispatch_allowed`, `stealth_set_recovery`, `stealth_recovery_pending`, `stealth_retirement_window_ready`, `stealth_maps_cache_opaque`, `stealth_capture_maps`, `stealth_invalidate_fork_cache`, `stealth_cache_window_active`, `stealth_shutdown`, `stealth_set_underlying_fork`, `stealth_underlying_fork`, `stealth_fork` | `stealth::{Operation, ExternalScope, dispatch_allowed, set_recovery, recovery_pending, retirement_window_ready, maps_cache, capture_maps, unhook, invalidate_fork_cache, cache_window_active, shutdown, set_underlying_fork, underlying_fork, fork_process}` |
+| Scoped unwind bridge | `unwind_bridge_configure`, `unwind_bridge_attach`, `unwind_bridge_detach`, `unwind_bridge_recover`, `unwind_bridge_has_active_hooks`, `unwind_bridge_trim_idle_storage` | `unwind_bridge::{Config, Binding, configure, attach, detach, recover, has_active_hooks, trim_idle_storage}` |
 | Zero-shadow-registry inline & symbol forwarding | `inline_install*`, `inline_uninstall`, `inline_chain_*`, `inline_drain_and_check_idle`, `inline_attach`, `inline_detach`, `symbol_install*`, `symbol_chain_add`, `symbol_attach`, `symbol_uninstall` | `inline_*`, `symbol_*`, `Runtime::{hook,chain,attach}_{inline,symbol}*` |
+
+Call and use `stealth::maps_cache()` / `yukiconnector_c_stealth_maps_cache_opaque()`
+and `stealth::capture_maps()` / `yukiconnector_c_stealth_capture_maps()` only while
+holding a `stealth::Operation` so cache access stays serialized against fork and
+shutdown.
 
 ## Zero-shadow-registry forwarding and escape hatches
 

@@ -570,6 +570,10 @@ int ihook_fork_unsubscribe_bridge(void* ctx, uint64_t sub) noexcept {
 
 void reset_connector_locks_in_child(yukiconnector_c_runtime* rt) noexcept {
   g_singleton_lock.reset_after_fork_child();
+#if YUKICONNECTOR_HAS_PLT
+  stealth_session_after_fork_child();
+  unwind_bridge_after_fork_child();
+#endif
   g_native_fork_in_flight = 0U;
   clear_native_fork_slots_in_child();
   if (rt != nullptr && g_active_connector == rt) {
@@ -606,8 +610,9 @@ void reset_connector_locks_in_child(yukiconnector_c_runtime* rt) noexcept {
 #endif
 }
 
-void dispatch_fork_prepare(yukiconnector_c_runtime* rt, bool drive_linker_explicitly) noexcept {
-  if (rt == nullptr) return;
+[[nodiscard]] bool dispatch_fork_prepare(yukiconnector_c_runtime* rt,
+                                         bool drive_linker_explicitly) noexcept {
+  if (rt == nullptr) return false;
 #if YUKICONNECTOR_HAS_IHOOK
   yukiihook_c_fork_callbacks ih_cbs{};
   bool have_ih = false;
@@ -618,7 +623,7 @@ void dispatch_fork_prepare(yukiconnector_c_runtime* rt, bool drive_linker_explic
 #endif
   {
     ScopedSpinLock guard(rt->fork_cb_lock);
-    if (__atomic_load_n(&rt->atfork_managed, __ATOMIC_ACQUIRE) == 0) return;
+    if (__atomic_load_n(&rt->atfork_managed, __ATOMIC_ACQUIRE) == 0) return false;
     ++rt->fork_in_flight;
 #if YUKICONNECTOR_HAS_IHOOK
     if (rt->ihook_fork_subscribed != 0 && rt->ihook_fork_cbs.prepare != nullptr) {
@@ -634,7 +639,11 @@ void dispatch_fork_prepare(yukiconnector_c_runtime* rt, bool drive_linker_explic
 #endif
   }
 
-  // Prepare order: YukiIhook -> YukiPLT -> YukiLinker
+  // Prepare order: unwind_bridge -> stealth_session -> YukiIhook -> YukiPLT -> YukiLinker
+#if YUKICONNECTOR_HAS_PLT
+  unwind_bridge_prepare_fork();
+  stealth_session_prepare_fork();
+#endif
 #if YUKICONNECTOR_HAS_IHOOK
   if (have_ih) ih_cbs.prepare(ih_cbs.context);
 #endif
@@ -649,6 +658,7 @@ void dispatch_fork_prepare(yukiconnector_c_runtime* rt, bool drive_linker_explic
 #else
   (void)drive_linker_explicitly;
 #endif
+  return true;
 }
 
 void dispatch_fork_parent(yukiconnector_c_runtime* rt, bool drive_linker_explicitly) noexcept {
@@ -678,7 +688,7 @@ void dispatch_fork_parent(yukiconnector_c_runtime* rt, bool drive_linker_explici
 #endif
   }
 
-  // Parent order: YukiLinker -> YukiPLT -> YukiIhook
+  // Parent order: YukiLinker -> YukiPLT -> YukiIhook -> stealth_session -> unwind_bridge
 #if YUKICONNECTOR_HAS_LINKER
   if (drive_linker_explicitly) {
     yukilinker_c_runtime* linker = __atomic_load_n(&rt->provider_core.runtime, __ATOMIC_ACQUIRE);
@@ -692,6 +702,10 @@ void dispatch_fork_parent(yukiconnector_c_runtime* rt, bool drive_linker_explici
 #endif
 #if YUKICONNECTOR_HAS_IHOOK
   if (have_ih) ih_cbs.parent(ih_cbs.context);
+#endif
+#if YUKICONNECTOR_HAS_PLT
+  stealth_session_after_fork_parent();
+  unwind_bridge_after_fork_parent();
 #endif
   {
     ScopedSpinLock guard(rt->fork_cb_lock);
@@ -725,6 +739,11 @@ void dispatch_fork_child(yukiconnector_c_runtime* rt, bool drive_linker_explicit
 #if YUKICONNECTOR_HAS_LINKER
   rebind_linker_observer_after_fork_child(rt);
 #endif
+#if YUKICONNECTOR_HAS_PLT
+  if (yukiconnector_c_fork_ready(rt, nullptr) == YUKICONNECTOR_C_OK) {
+    stealth_session_adopt_managed_fork_child();
+  }
+#endif
 }
 
 #if YUKICONNECTOR_ENABLE_RAW_ATFORK
@@ -743,7 +762,11 @@ void native_atfork_prepare() noexcept {
       ++g_native_fork_in_flight;
     }
   }
-  if (pinned != nullptr) dispatch_fork_prepare(pinned, /*drive_linker_explicitly=*/false);
+  if (pinned != nullptr && !dispatch_fork_prepare(pinned, /*drive_linker_explicitly=*/false)) {
+    ScopedSpinLock guard(g_singleton_lock);
+    (void)take_native_fork_slot_parent_locked(pid);
+    if (g_native_fork_in_flight > 0U) --g_native_fork_in_flight;
+  }
 }
 
 void native_atfork_parent() noexcept {
@@ -769,13 +792,17 @@ void native_atfork_child() noexcept {
     dispatch_fork_child(pinned, /*drive_linker_explicitly=*/false);
   } else {
     g_native_fork_in_flight = 0U;
+#if YUKICONNECTOR_HAS_PLT
+    stealth_session_after_fork_child();
+    unwind_bridge_after_fork_child();
+#endif
   }
 }
 #endif  // YUKICONNECTOR_ENABLE_RAW_ATFORK
 
 void host_disp_prepare(void* ctx) noexcept {
-  dispatch_fork_prepare(static_cast<yukiconnector_c_runtime*>(ctx),
-                        /*drive_linker_explicitly=*/true);
+  (void)dispatch_fork_prepare(static_cast<yukiconnector_c_runtime*>(ctx),
+                              /*drive_linker_explicitly=*/true);
 }
 
 void host_disp_parent(void* ctx) noexcept {
@@ -832,6 +859,7 @@ int32_t teardown_atfork(yukiconnector_c_runtime* rt, yukiconnector_c_error_info*
     return set_connector_error(out_err, YUKICONNECTOR_C_FORK_IN_PROGRESS);
   }
   const bool was_managed = (__atomic_load_n(&rt->atfork_managed, __ATOMIC_ACQUIRE) != 0);
+  const bool was_host = (__atomic_load_n(&rt->using_host_dispatcher, __ATOMIC_ACQUIRE) != 0);
   bool any_component_atfork = false;
 #if YUKICONNECTOR_HAS_PLT
   any_component_atfork = any_component_atfork || (rt->plt_atfork_enabled != 0);
@@ -844,8 +872,7 @@ int32_t teardown_atfork(yukiconnector_c_runtime* rt, yukiconnector_c_error_info*
   }
 
   if (was_managed) {
-    if (__atomic_load_n(&rt->using_host_dispatcher, __ATOMIC_ACQUIRE) != 0 &&
-        rt->host_dispatcher.unsubscribe_and_drain != nullptr) {
+    if (was_host && rt->host_dispatcher.unsubscribe_and_drain != nullptr) {
       const int unsub_rc = rt->host_dispatcher.unsubscribe_and_drain(rt->host_dispatcher.context,
                                                                      rt->host_fork_subscription);
       if (unsub_rc != 0) {
@@ -873,7 +900,7 @@ int32_t teardown_atfork(yukiconnector_c_runtime* rt, yukiconnector_c_error_info*
   if (rt->plt_atfork_enabled != 0) {
     const yukiplt_c_error plt_err = yukiplt_c_disable_atfork();
     if (plt_err.code != YUKIPLT_C_SUCCESS && plt_err.code != YUKIPLT_C_FORK_CHILD_UNAVAILABLE) {
-      if (was_managed) __atomic_store_n(&rt->atfork_managed, 1, __ATOMIC_RELEASE);
+      if (was_managed && !was_host) __atomic_store_n(&rt->atfork_managed, 1, __ATOMIC_RELEASE);
       return set_plt_error(out_err, plt_err);
     }
     rt->plt_atfork_enabled = 0;
@@ -884,7 +911,7 @@ int32_t teardown_atfork(yukiconnector_c_runtime* rt, yukiconnector_c_error_info*
   if (rt->ihook_atfork_enabled != 0) {
     const int32_t ih_rc = yukiihook_c_disable_atfork();
     if (ih_rc != YUKIIHOOK_C_SUCCESS && ih_rc != YUKIIHOOK_C_FORK_CHILD_UNAVAILABLE) {
-      if (was_managed) __atomic_store_n(&rt->atfork_managed, 1, __ATOMIC_RELEASE);
+      if (was_managed && !was_host) __atomic_store_n(&rt->atfork_managed, 1, __ATOMIC_RELEASE);
       return set_ihook_error(out_err, ih_rc);
     }
     rt->ihook_atfork_enabled = 0;
@@ -1183,6 +1210,10 @@ extern "C" int yukiconnector_c_has_feature(uint32_t feature) noexcept {
   if (feature == YUKICONNECTOR_C_FEATURE_HYBRID_HOOK) {
     return (YUKICONNECTOR_HAS_PLT && YUKICONNECTOR_HAS_IHOOK) ? 1 : 0;
   }
+  if (feature == YUKICONNECTOR_C_FEATURE_STEALTH_SESSION ||
+      feature == YUKICONNECTOR_C_FEATURE_UNWIND_BRIDGE) {
+    return YUKICONNECTOR_HAS_PLT;
+  }
   return 0;
 }
 
@@ -1422,8 +1453,11 @@ extern "C" int32_t yukiconnector_c_destroy(yukiconnector_c_runtime* rt,
   }
 #endif
 
-  const int32_t fork_rc = teardown_atfork(rt, out_err);
-  if (fork_rc != YUKICONNECTOR_C_OK) return fork_rc;
+  {
+    ScopedSpinLock atfork_guard(rt->atfork_lifecycle_lock);
+    const int32_t fork_rc = teardown_atfork(rt, out_err);
+    if (fork_rc != YUKICONNECTOR_C_OK) return fork_rc;
+  }
 
 #if YUKICONNECTOR_HAS_PLT
   if (rt->rule_driver != nullptr && rt->rule_driver_ops != nullptr) {
@@ -1496,9 +1530,18 @@ extern "C" int32_t yukiconnector_c_prepare_fork(yukiconnector_c_runtime* rt,
   }
   __atomic_store_n(&rt->manual_fork_pid, current_pid(), __ATOMIC_RELEASE);
 
+#if YUKICONNECTOR_HAS_PLT
+  unwind_bridge_prepare_fork();
+  stealth_session_prepare_fork();
+#endif
+
 #if YUKICONNECTOR_HAS_IHOOK
   const int32_t ih_rc = yukiihook_c_prepare_fork();
   if (ih_rc != YUKIIHOOK_C_SUCCESS) {
+#if YUKICONNECTOR_HAS_PLT
+    stealth_session_after_fork_parent();
+    unwind_bridge_after_fork_parent();
+#endif
     __atomic_store_n(&rt->manual_fork_pid, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&rt->manual_fork_active, 0, __ATOMIC_RELEASE);
     return set_ihook_error(out_err, ih_rc);
@@ -1511,6 +1554,8 @@ extern "C" int32_t yukiconnector_c_prepare_fork(yukiconnector_c_runtime* rt,
 #if YUKICONNECTOR_HAS_IHOOK
     (void)yukiihook_c_after_fork_parent();
 #endif
+    stealth_session_after_fork_parent();
+    unwind_bridge_after_fork_parent();
     __atomic_store_n(&rt->manual_fork_pid, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&rt->manual_fork_active, 0, __ATOMIC_RELEASE);
     return set_plt_error(out_err, plt_err);
@@ -1553,6 +1598,10 @@ extern "C" int32_t yukiconnector_c_after_fork_parent(yukiconnector_c_runtime* rt
     first_err = set_ihook_error(out_err, ih_rc);
   }
 #endif
+#if YUKICONNECTOR_HAS_PLT
+  stealth_session_after_fork_parent();
+  unwind_bridge_after_fork_parent();
+#endif
 
   __atomic_store_n(&rt->manual_fork_pid, 0U, __ATOMIC_RELEASE);
   __atomic_store_n(&rt->manual_fork_active, 0, __ATOMIC_RELEASE);
@@ -1594,6 +1643,12 @@ extern "C" int32_t yukiconnector_c_after_fork_child(yukiconnector_c_runtime* rt,
 
   __atomic_store_n(&rt->manual_fork_pid, 0U, __ATOMIC_RELEASE);
   __atomic_store_n(&rt->manual_fork_active, 0, __ATOMIC_RELEASE);
+#if YUKICONNECTOR_HAS_PLT
+  if (first_err == YUKICONNECTOR_C_OK &&
+      yukiconnector_c_fork_ready(rt, nullptr) == YUKICONNECTOR_C_OK) {
+    stealth_session_adopt_managed_fork_child();
+  }
+#endif
   return first_err;
 }
 
@@ -1682,6 +1737,7 @@ extern "C" int32_t yukiconnector_c_fork_ready(const yukiconnector_c_runtime* rt,
 extern "C" int32_t yukiconnector_c_trim_idle_storage(yukiconnector_c_error_info* out_err) noexcept {
   using namespace yukiconnector::internal;
 #if YUKICONNECTOR_HAS_PLT
+  yukiconnector_c_unwind_bridge_trim_idle_storage();
   const yukiplt_c_error plt_err = yukiplt_c_trim_idle_storage();
   if (plt_err.code != YUKIPLT_C_SUCCESS) return set_plt_error(out_err, plt_err);
 #endif

@@ -8,6 +8,7 @@
 #error "YukiConnector requires C++17"
 #endif
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -34,7 +35,32 @@
 #pragma GCC visibility push(hidden)
 #endif
 
+struct dl_phdr_info;
+
 namespace yukiconnector {
+
+// Materialize system symbols inside the loader's enumeration callback so
+// dlclose cannot invalidate borrowed PHDR or dynamic-table data.
+// The operation must not enter the private-image registry under this lock.
+template <class Iterate, class Operation>
+[[nodiscard]] int with_system_image_scope(Iterate iterate, Operation&& operation) noexcept {
+  static_assert(noexcept(operation()));
+  static_assert(std::is_same_v<decltype(operation()), int>);
+  struct Context {
+    std::remove_reference_t<Operation>* fn;
+    int error = ENOENT;
+    bool visited = false;
+  } context{std::addressof(operation)};
+  const int result = iterate(
+      [](struct dl_phdr_info*, size_t, void* raw) noexcept -> int {
+        auto& state = *static_cast<Context*>(raw);
+        state.visited = true;
+        state.error = (*state.fn)();
+        return 1;
+      },
+      &context);
+  return !context.visited && result < 0 ? (errno ? errno : EIO) : context.error;
+}
 
 enum class Status : int32_t {
   kOk = YUKICONNECTOR_C_OK,
@@ -73,6 +99,8 @@ enum class Feature : uint32_t {
   kForkCoordinator = YUKICONNECTOR_C_FEATURE_FORK_COORDINATOR,
   kPltClosure = YUKICONNECTOR_C_FEATURE_PLT_CLOSURE,
   kHybridHook = YUKICONNECTOR_C_FEATURE_HYBRID_HOOK,
+  kStealthSession = YUKICONNECTOR_C_FEATURE_STEALTH_SESSION,
+  kUnwindBridge = YUKICONNECTOR_C_FEATURE_UNWIND_BRIDGE,
 };
 
 [[nodiscard]] inline uint32_t abi_version() noexcept { return yukiconnector_c_abi_version(); }
@@ -1655,6 +1683,161 @@ class HybridHook {
   (void)yukiconnector_c_trim_idle_storage(&c_err);
   return ErrorInfo::from_c(c_err);
 }
+
+#if YUKICONNECTOR_HAS_PLT
+namespace stealth {
+
+enum class Access : uint32_t {
+  Install = YUKICONNECTOR_C_STEALTH_INSTALL,
+  Recover = YUKICONNECTOR_C_STEALTH_RECOVER,
+  Retire = YUKICONNECTOR_C_STEALTH_RETIRE,
+  Fork = YUKICONNECTOR_C_STEALTH_FORK,
+};
+
+class Operation {
+ public:
+  explicit Operation(Access access = Access::Install) noexcept
+      : acquired_(yukiconnector_c_stealth_operation_enter(static_cast<uint32_t>(access)) != 0) {}
+  ~Operation() {
+    if (acquired_) yukiconnector_c_stealth_operation_leave();
+  }
+  void seal() const noexcept {
+    if (acquired_) yukiconnector_c_stealth_operation_seal();
+  }
+  Operation(const Operation&) = delete;
+  Operation& operator=(const Operation&) = delete;
+  [[nodiscard]] explicit operator bool() const noexcept { return acquired_; }
+
+ private:
+  bool acquired_ = false;
+};
+
+class ExternalScope {
+ public:
+  explicit ExternalScope(unsigned timeout_ms = 5000U) noexcept {
+    (void)yukiconnector_c_stealth_external_enter(static_cast<uint32_t>(timeout_ms), &owner_,
+                                                 &error_);
+  }
+  ~ExternalScope() {
+    if (owner_ != 0) yukiconnector_c_stealth_external_leave(owner_);
+  }
+  ExternalScope(const ExternalScope&) = delete;
+  ExternalScope& operator=(const ExternalScope&) = delete;
+  ExternalScope(ExternalScope&&) = delete;
+  ExternalScope& operator=(ExternalScope&&) = delete;
+  [[nodiscard]] explicit operator bool() const noexcept { return error_ == 0; }
+  [[nodiscard]] int error() const noexcept { return error_; }
+
+ private:
+  int owner_ = 0;
+  int error_ = 0;
+};
+
+[[nodiscard]] inline bool dispatch_allowed() noexcept {
+  return yukiconnector_c_stealth_dispatch_allowed() != 0;
+}
+
+inline void set_recovery(int& owner_pending, bool pending) noexcept {
+  yukiconnector_c_stealth_set_recovery(&owner_pending, pending ? 1 : 0);
+}
+
+// Callers sharing a bool flag across threads must serialize externally; prefer int& overload.
+inline void set_recovery(bool& owner_pending, bool pending) noexcept {
+  int flag = owner_pending ? 1 : 0;
+  yukiconnector_c_stealth_set_recovery(&flag, pending ? 1 : 0);
+  owner_pending = flag != 0;
+}
+
+[[nodiscard]] inline bool recovery_pending() noexcept {
+  return yukiconnector_c_stealth_recovery_pending() != 0;
+}
+
+[[nodiscard]] inline bool retirement_window_ready(bool private_tsd_live) noexcept {
+  return yukiconnector_c_stealth_retirement_window_ready(private_tsd_live ? 1 : 0) != 0;
+}
+
+inline void invalidate_fork_cache() noexcept { yukiconnector_c_stealth_invalidate_fork_cache(); }
+
+[[nodiscard]] inline bool cache_window_active() noexcept {
+  return yukiconnector_c_stealth_cache_window_active() != 0;
+}
+
+#if !defined(YUKICONNECTOR_NO_PLT_CPP_STL)
+// Call and use maps_cache() / capture_maps() only while holding a stealth::Operation.
+[[nodiscard]] inline yukiplt::MapsCache& maps_cache() noexcept {
+  return *static_cast<yukiplt::MapsCache*>(yukiconnector_c_stealth_maps_cache_opaque());
+}
+
+[[nodiscard]] inline yukiplt::Error capture_maps() noexcept {
+  yukiplt_c_error err{};
+  (void)yukiconnector_c_stealth_capture_maps(&err);
+  return {static_cast<yukiplt::ErrorCode>(err.code), err.sys_errno};
+}
+
+[[nodiscard]] inline yukiplt::Error unhook(yukiplt::HookHandle& handle,
+                                           yukiplt::SlotReport* slots = nullptr, size_t count = 0U,
+                                           yukiplt::OperationDiagnostic* diagnostic = nullptr) {
+  if (!cache_window_active()) return yukiplt::unhook_diagnosed(handle, slots, count, diagnostic);
+  const yukiplt::Error error =
+      yukiplt::unhook_cached(maps_cache(), handle, slots, count, diagnostic);
+  if (!error.ok()) {
+    invalidate_fork_cache();
+    if (handle.valid()) return yukiplt::unhook_diagnosed(handle, slots, count, diagnostic);
+  }
+  return error;
+}
+#endif  // !defined(YUKICONNECTOR_NO_PLT_CPP_STL)
+
+[[nodiscard]] inline bool shutdown(yukiconnector_c_runtime* rt,
+                                   bool destroy_runtime = false) noexcept {
+  return yukiconnector_c_stealth_shutdown(rt, destroy_runtime ? 1 : 0) != 0;
+}
+
+inline void set_underlying_fork(yukiconnector_c_fork_fn fn) noexcept {
+  yukiconnector_c_stealth_set_underlying_fork(fn);
+}
+
+[[nodiscard]] inline yukiconnector_c_fork_fn underlying_fork() noexcept {
+  return yukiconnector_c_stealth_underlying_fork();
+}
+
+[[nodiscard]] inline pid_t fork_process(
+    yukiconnector_c_runtime* rt, yukiconnector_c_fork_fn original,
+    const yukiconnector_c_stealth_fork_hooks* hooks = nullptr) noexcept {
+  return yukiconnector_c_stealth_fork(rt, original, hooks);
+}
+
+}  // namespace stealth
+
+namespace unwind_bridge {
+
+using Config = yukiconnector_c_unwind_bridge_config;
+using Binding = yukiconnector_c_unwind_binding;
+
+[[nodiscard]] inline bool configure(const Config& cfg) noexcept {
+  return yukiconnector_c_unwind_bridge_configure(&cfg) != 0;
+}
+
+[[nodiscard]] inline bool attach(const void* module_anchor, Binding* binding) noexcept {
+  return yukiconnector_c_unwind_bridge_attach(module_anchor, binding) != 0;
+}
+
+[[nodiscard]] inline bool detach(Binding& binding) noexcept {
+  return yukiconnector_c_unwind_bridge_detach(&binding) != 0;
+}
+
+[[nodiscard]] inline bool recover() noexcept {
+  return yukiconnector_c_unwind_bridge_recover() != 0;
+}
+
+[[nodiscard]] inline bool has_active_hooks() noexcept {
+  return yukiconnector_c_unwind_bridge_has_active_hooks() != 0;
+}
+
+inline void trim_idle_storage() noexcept { yukiconnector_c_unwind_bridge_trim_idle_storage(); }
+
+}  // namespace unwind_bridge
+#endif  // YUKICONNECTOR_HAS_PLT
 
 }  // namespace yukiconnector
 

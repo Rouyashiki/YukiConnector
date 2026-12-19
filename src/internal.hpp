@@ -209,6 +209,16 @@ struct ScopedSpinLock {
   PidSpinLock& lock_;
 };
 
+struct ScopedRecursiveLock {
+  explicit ScopedRecursiveLock(PidRecursiveLock& lk) noexcept : lock_(lk) { lock_.lock(); }
+  ~ScopedRecursiveLock() { lock_.unlock(); }
+  ScopedRecursiveLock(const ScopedRecursiveLock&) = delete;
+  ScopedRecursiveLock& operator=(const ScopedRecursiveLock&) = delete;
+
+ private:
+  PidRecursiveLock& lock_;
+};
+
 inline int32_t set_error(yukiconnector_c_error_info* out, int32_t status, uint32_t source,
                          int32_t raw_code, int32_t sys_errno = 0, uint32_t stage = 0U) noexcept {
   if (out != nullptr) {
@@ -539,6 +549,14 @@ struct RuleDriverRuntimeOps {
                                                  const RuleDriverRuntimeOps** out_ops,
                                                  yukiconnector_c_error_info* out_err) noexcept;
 #endif
+
+void unwind_bridge_prepare_fork() noexcept;
+void unwind_bridge_after_fork_parent() noexcept;
+void unwind_bridge_after_fork_child() noexcept;
+void stealth_session_prepare_fork() noexcept;
+void stealth_session_after_fork_parent() noexcept;
+void stealth_session_after_fork_child() noexcept;
+void stealth_session_adopt_managed_fork_child() noexcept;
 #endif
 
 }  // namespace yukiconnector::internal

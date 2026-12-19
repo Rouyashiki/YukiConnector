@@ -68,7 +68,8 @@ if(YUKICONNECTOR_STEALTH_EMBED)
     "${PROJECT_SOURCE_DIR}/src/linker_plt.cpp"
     "${PROJECT_SOURCE_DIR}/src/linker_ihook.cpp"
     "${PROJECT_SOURCE_DIR}/src/plt_ihook.cpp"
-    "${PROJECT_SOURCE_DIR}/src/ihook_api.cpp")
+    "${PROJECT_SOURCE_DIR}/src/ihook_api.cpp"
+    "${PROJECT_SOURCE_DIR}/src/system_unwind.cpp")
   set_property(SOURCE ${_yc_no_unwind_sources} APPEND PROPERTY COMPILE_OPTIONS
     "$<$<NOT:$<CONFIG:Debug>>:-fno-unwind-tables>;$<$<NOT:$<CONFIG:Debug>>:-fno-asynchronous-unwind-tables>")
   unset(_yc_no_unwind_sources)

@@ -72,6 +72,7 @@ foreach(_yc_mod IN ITEMS yukiconnector_dlopen_target yukiconnector_dlopen_peer)
 endforeach()
 
 add_executable(c_host c_host.c)
+add_dependencies(c_host yukiconnector_dlopen_target)
 set_target_properties(c_host PROPERTIES
   LINKER_LANGUAGE CXX C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
 target_link_libraries(c_host PRIVATE

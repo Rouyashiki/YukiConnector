@@ -26,12 +26,13 @@ All supported Android ABIs can install into the same prefix. Exported targets,
 | `YUKICONNECTOR_WITH_IHOOK` | `AUTO` | Enable `YukiIhook` integration (`AUTO`, `ON`, `OFF`) |
 | `YUKICONNECTOR_LIBRARY_TYPE` | `STATIC` | `STATIC` archive or `SHARED` DSO (`SHARED` requires `YUKICONNECTOR_WITH_LINKER=OFF`) |
 | `YUKICONNECTOR_BUILD_LINKER_BOOTSTRAP` | `OFF` | Also build `YukiLinker::bootstrap` when building `YukiLinker` from source |
-| `YUKICONNECTOR_LTO` | `OFF` | Enable Full LTO for Release builds (propagated to `YukiPLT`) |
+| `YUKICONNECTOR_LTO` | `OFF` | Enable Full LTO for Release builds (propagated to `YukiPLT`, `YukiIhook`, and `YukiLinker`) |
 | `YUKICONNECTOR_STEALTH_EMBED` | `OFF` | Configure static embedded profile for self-unmapping hosts (`PT_TLS == 0`, zero extra `pthread_key_create` / `pthread_atfork`, `LITE` `YukiIhook` default, no stack protector) |
 | `YUKICONNECTOR_IHOOK_PROFILE` | `FULL` (`LITE` when `STEALTH_EMBED=ON`) | `YukiIhook` feature profile (`FULL`, `CORE`, `LITE`) when built from source |
 | `YUKICONNECTOR_IHOOK_SYMBOL_RESOLVER` | `AUTO` | Override `YukiIhook` read-only ELF symbol resolver/enumeration (`AUTO`, `ON`, `OFF`) when built from source |
 | `YUKICONNECTOR_IHOOK_DEBUGDATA_XZ` | `AUTO` | Override `YukiIhook` `.gnu_debugdata` XZ decompression (`AUTO`, `ON`, `OFF`) when built from source |
 | `YUKICONNECTOR_ENABLE_RAW_ATFORK` | `ON` (`OFF` when `STEALTH_EMBED=ON`) | Allow `pthread_atfork` registration in native fork mode |
+| `YUKICONNECTOR_ENABLE_PLT_RULES` | `ON` | Compile the managed `YukiPLT` rule driver (`OFF` omits `rule_driver_*` state for standalone stealth/unwind hosts) |
 | `YUKICONNECTOR_SYSTEM_PHDR_ITERATOR` | `""` | Custom `dl_iterate_phdr`-compatible C identifier propagated to `YukiConnector`, `YukiPLT`, and `YukiIhook` |
 | `YUKICONNECTOR_WERROR` | `${PROJECT_IS_TOP_LEVEL}` | Treat compiler warnings as errors |
 
@@ -78,6 +79,11 @@ find_package(YukiConnector CONFIG REQUIRED)
 add_library(core SHARED core.cpp)
 target_link_libraries(core PRIVATE YukiConnector::yukiconnector)
 ```
+
+When `YukiLinker` is enabled on Android, `YukiConnector::linker_anonymous_core`
+is also exposed as an alias to `YukiLinker::anonymous_core` (and
+`YukiConnector::linker_bootstrap` when `YUKICONNECTOR_BUILD_LINKER_BOOTSTRAP=ON`)
+for self-mapped anonymous Core targets.
 
 When cross-compiling with `android.toolchain.cmake`, pass
 `-DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH` so CMake searches host installation

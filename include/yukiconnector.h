@@ -6,6 +6,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #define YUKICONNECTOR_VERSION_MAJOR 0
 #define YUKICONNECTOR_VERSION_MINOR 1
@@ -74,7 +75,9 @@ enum yukiconnector_c_feature {
   YUKICONNECTOR_C_FEATURE_OBSERVER_MUX = 5,
   YUKICONNECTOR_C_FEATURE_FORK_COORDINATOR = 6,
   YUKICONNECTOR_C_FEATURE_PLT_CLOSURE = 7,
-  YUKICONNECTOR_C_FEATURE_HYBRID_HOOK = 8
+  YUKICONNECTOR_C_FEATURE_HYBRID_HOOK = 8,
+  YUKICONNECTOR_C_FEATURE_STEALTH_SESSION = 9,
+  YUKICONNECTOR_C_FEATURE_UNWIND_BRIDGE = 10
 };
 
 enum yukiconnector_c_status {
@@ -519,6 +522,92 @@ YUKICONNECTOR_API int32_t yukiconnector_c_plt_image_from_id(
     yukiconnector_c_runtime* rt, yukilinker_c_image_id image_id, yukiplt_c_image* out_image,
     yukiconnector_c_error_info* out_err) YUKICONNECTOR_C_NOEXCEPT;
 #endif
+
+#if YUKICONNECTOR_HAS_PLT
+/* ==============================================================================================
+ * 5b. Stealth Session Gate, MapsCache, Managed Fork & Scoped Unwind Bridge
+ * ============================================================================================== */
+
+enum yukiconnector_c_stealth_access {
+  YUKICONNECTOR_C_STEALTH_INSTALL = 0,
+  YUKICONNECTOR_C_STEALTH_RECOVER = 1,
+  YUKICONNECTOR_C_STEALTH_RETIRE = 2,
+  YUKICONNECTOR_C_STEALTH_FORK = 3
+};
+
+typedef struct yukiconnector_c_stealth_fork_hooks {
+  uint32_t struct_size;
+  void* user;
+  int (*prepare)(void* user);
+  void (*after_parent)(void* user);
+  void (*after_child)(void* user);
+  void (*post_child_callbacks)(void* user);
+} yukiconnector_c_stealth_fork_hooks;
+
+YUKICONNECTOR_API int yukiconnector_c_stealth_operation_enter(uint32_t access)
+    YUKICONNECTOR_C_NOEXCEPT;
+YUKICONNECTOR_API void yukiconnector_c_stealth_operation_leave(void) YUKICONNECTOR_C_NOEXCEPT;
+YUKICONNECTOR_API void yukiconnector_c_stealth_operation_seal(void) YUKICONNECTOR_C_NOEXCEPT;
+
+YUKICONNECTOR_API int yukiconnector_c_stealth_external_enter(
+    uint32_t timeout_ms, int* out_owner, int* out_error) YUKICONNECTOR_C_NOEXCEPT;
+/* Must be called on the same thread that acquired *out_owner = 1. */
+YUKICONNECTOR_API void yukiconnector_c_stealth_external_leave(int owner) YUKICONNECTOR_C_NOEXCEPT;
+
+YUKICONNECTOR_API int yukiconnector_c_stealth_dispatch_allowed(void) YUKICONNECTOR_C_NOEXCEPT;
+YUKICONNECTOR_API void yukiconnector_c_stealth_set_recovery(int* owner_pending,
+                                                            int pending) YUKICONNECTOR_C_NOEXCEPT;
+YUKICONNECTOR_API int yukiconnector_c_stealth_recovery_pending(void) YUKICONNECTOR_C_NOEXCEPT;
+YUKICONNECTOR_API int yukiconnector_c_stealth_retirement_window_ready(int private_tsd_live)
+    YUKICONNECTOR_C_NOEXCEPT;
+
+/* Call and use maps_cache_opaque / capture_maps only while holding a stealth operation
+ * (serialized against fork and shutdown). */
+YUKICONNECTOR_API void* yukiconnector_c_stealth_maps_cache_opaque(void) YUKICONNECTOR_C_NOEXCEPT;
+YUKICONNECTOR_API int32_t yukiconnector_c_stealth_capture_maps(yukiplt_c_error* out_plt_err)
+    YUKICONNECTOR_C_NOEXCEPT;
+YUKICONNECTOR_API void yukiconnector_c_stealth_invalidate_fork_cache(void) YUKICONNECTOR_C_NOEXCEPT;
+YUKICONNECTOR_API int yukiconnector_c_stealth_cache_window_active(void) YUKICONNECTOR_C_NOEXCEPT;
+YUKICONNECTOR_API int yukiconnector_c_stealth_shutdown(
+    yukiconnector_c_runtime* rt, int destroy_runtime) YUKICONNECTOR_C_NOEXCEPT;
+
+typedef pid_t (*yukiconnector_c_fork_fn)(void);
+
+YUKICONNECTOR_API void yukiconnector_c_stealth_set_underlying_fork(yukiconnector_c_fork_fn fn)
+    YUKICONNECTOR_C_NOEXCEPT;
+YUKICONNECTOR_API yukiconnector_c_fork_fn yukiconnector_c_stealth_underlying_fork(void)
+    YUKICONNECTOR_C_NOEXCEPT;
+/* Requires a runtime without an active native or host-dispatcher atfork registration. */
+YUKICONNECTOR_API pid_t yukiconnector_c_stealth_fork(
+    yukiconnector_c_runtime* rt, yukiconnector_c_fork_fn original_fork,
+    const yukiconnector_c_stealth_fork_hooks* hooks) YUKICONNECTOR_C_NOEXCEPT;
+
+typedef struct yukiconnector_c_unwind_bridge_config {
+  uint32_t struct_size;
+  void* iterate_phdr_replacement;
+  void* find_exidx_replacement;
+  void (*log)(void* user, int level, const char* msg);
+  void* log_user;
+} yukiconnector_c_unwind_bridge_config;
+
+typedef struct yukiconnector_c_unwind_binding {
+  uint64_t ids[4];
+  uint8_t count;
+  uint8_t reserved[7];
+} yukiconnector_c_unwind_binding;
+
+YUKICONNECTOR_API int yukiconnector_c_unwind_bridge_configure(
+    const yukiconnector_c_unwind_bridge_config* cfg) YUKICONNECTOR_C_NOEXCEPT;
+YUKICONNECTOR_API int yukiconnector_c_unwind_bridge_attach(
+    const void* module_anchor,
+    yukiconnector_c_unwind_binding* out_binding) YUKICONNECTOR_C_NOEXCEPT;
+YUKICONNECTOR_API int yukiconnector_c_unwind_bridge_detach(yukiconnector_c_unwind_binding* binding)
+    YUKICONNECTOR_C_NOEXCEPT;
+YUKICONNECTOR_API int yukiconnector_c_unwind_bridge_recover(void) YUKICONNECTOR_C_NOEXCEPT;
+YUKICONNECTOR_API int yukiconnector_c_unwind_bridge_has_active_hooks(void) YUKICONNECTOR_C_NOEXCEPT;
+YUKICONNECTOR_API void yukiconnector_c_unwind_bridge_trim_idle_storage(void)
+    YUKICONNECTOR_C_NOEXCEPT;
+#endif  // YUKICONNECTOR_HAS_PLT
 
 /* ==============================================================================================
  * 6. Inline & Symbol Hook Convenience Forwarding (Zero Shadow Registry, Unified Error Info)

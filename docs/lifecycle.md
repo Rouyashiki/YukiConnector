@@ -53,14 +53,38 @@ health across managed engines, and enforces a deterministic cross-library order 
 native `pthread_atfork`, an external `cfg.fork_dispatcher`, or manual
 `prepare_fork` / `after_fork_{parent,child}` brackets:
 
-1. **Prepare**: `YukiIhook` -> `YukiPLT` -> `YukiLinker`.
-2. **Parent**: `YukiLinker` -> `YukiPLT` -> `YukiIhook`.
-3. **Child**: reset internal PID spinlocks -> `YukiLinker` -> `YukiPLT` ->
+1. **Prepare**: `unwind_bridge` (when `YukiPLT` is enabled) -> `YukiIhook` -> `YukiPLT` -> `YukiLinker`.
+2. **Parent**: `YukiLinker` -> `YukiPLT` -> `YukiIhook` -> `unwind_bridge`.
+3. **Child**: reset internal PID locks and `unwind_bridge` -> `YukiLinker` -> `YukiPLT` ->
    `YukiIhook` -> automatically rebind `yukilinker_c_image_observer_bind` so
    private module loads in the child continue driving `RuleDriver` and
    `ImageProvider`. Standalone `LinkerIhookBridge` callers perform the same
    child observer rebind via `yukiconnector_c_linker_ihook_after_fork_child` /
    `LinkerIhookBridge::after_fork_child()` after `yukilinker_c_after_fork(linker, 1)`.
+
+## Stealth session gate and scoped unwind bridge
+
+When `YukiPLT` is enabled (`Feature::kStealthSession`, `Feature::kUnwindBridge`),
+embedded hosts can coordinate PLT/inline retirement and managed `fork()` without
+duplicating session state:
+
+- `stealth::Operation` and `stealth::ExternalScope` serialize mutation, recovery,
+  retirement, and `fork()` admission while sharing a single `yukiplt::MapsCache`
+  that automatically refreshes across `stealth::fork_process()` and invalidates on
+  mapping changes.
+- `stealth::fork_process()` coordinates `unwind_bridge` -> `YukiIhook` -> `YukiPLT` -> `YukiLinker`
+  fork brackets alongside optional host fork hooks; it is mutually exclusive with
+  `YUKICONNECTOR_C_MANAGE_ATFORK` (and `Runtime` instances using `pthread_atfork` or
+  an external `fork_dispatcher`). `Runtime` (`pthread_atfork`, external `fork_dispatcher`,
+  and manual `prepare_fork`) synchronizes `unwind_bridge` locking across `fork()`.
+- `unwind_bridge::attach()` / `detach()` / `recover()` refcount PLT redirections of
+  `dl_iterate_phdr` (and ARM32 `dl_unwind_find_exidx`) on `SYSTEM`-loaded module
+  images and up to 3 external shared unwinder DSOs (probing `_Unwind_RaiseException`,
+  `__cxa_throw`, `_Unwind_Resume`, and `__gxx_personality_v0`), blocking host retirement
+  while hooks remain active or recovery is pending, and reclaiming idle storage in
+  `yukiconnector_c_trim_idle_storage()`. Never call `unwind_bridge_*` from inside a
+  `dlopen` constructor or a `dl_iterate_phdr` callback because it acquires the loader
+  lock via `system_iterate_phdr` alongside internal bridge locking.
 
 ## Explicit RAII release
 

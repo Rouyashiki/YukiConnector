@@ -1310,10 +1310,149 @@ void test_heterogeneous_multi_image_closure_rule_splitting(yukilinker_c_runtime*
 
 #endif  // !YUKICONNECTOR_TEST_SHARED
 
+void test_system_image_scope_wrapper() {
+  const auto visited = [](int (*cb)(struct dl_phdr_info*, size_t, void*), void* data) noexcept {
+    return cb(nullptr, 0U, data);
+  };
+  TEST_CHECK(yukiconnector::with_system_image_scope(visited, []() noexcept { return 0; }) == 0);
+  const auto empty = [](int (*)(struct dl_phdr_info*, size_t, void*), void*) noexcept { return 0; };
+  TEST_CHECK(yukiconnector::with_system_image_scope(empty, []() noexcept { return 0; }) == ENOENT);
+  const auto failed = [](int (*)(struct dl_phdr_info*, size_t, void*), void*) noexcept {
+    errno = EIO;
+    return -1;
+  };
+  TEST_CHECK(yukiconnector::with_system_image_scope(failed, []() noexcept { return 0; }) == EIO);
+}
+
+#if !defined(YUKICONNECTOR_TEST_SHARED) && YUKICONNECTOR_HAS_PLT
+using ProbePhdrFn = int (*)(void);
+
+int g_cpp_unwind_intercepts = 0;
+int g_cpp_unwind_logs = 0;
+
+int cpp_unwind_iterate_phdr_replacement(int (*callback)(struct dl_phdr_info*, size_t, void*),
+                                        void* data) {
+  ++g_cpp_unwind_intercepts;
+  return dl_iterate_phdr(callback, data);
+}
+
+void cpp_unwind_log_cb(void* user, int level, const char* msg) {
+  (void)user;
+  (void)level;
+  (void)msg;
+  ++g_cpp_unwind_logs;
+}
+
+void test_stealth_and_unwind_cpp_in_child(const char* explicit_path) {
+  const pid_t child = fork();
+  TEST_CHECK(child >= 0);
+  if (child == 0) {
+    yukiconnector::Config cfg{};
+    cfg.flags = YUKICONNECTOR_C_MANAGE_NONE;
+    yukiconnector::Runtime rt;
+    TEST_CHECK(rt.init(cfg).ok());
+
+    void* dso = open_fixture_dso("libyukiconnector_dlopen_target.so", explicit_path);
+    TEST_CHECK(dso != nullptr);
+    auto probe_phdr = reinterpret_cast<ProbePhdrFn>(
+        reinterpret_cast<uintptr_t>(dlsym(dso, "yukiconnector_dlopen_probe_phdr")));
+    TEST_CHECK(probe_phdr != nullptr);
+
+    g_cpp_unwind_intercepts = 0;
+    g_cpp_unwind_logs = 0;
+    TEST_CHECK(probe_phdr() > 0 && g_cpp_unwind_intercepts == 0);
+
+    yukiconnector::unwind_bridge::Config ucfg{};
+    ucfg.struct_size = sizeof(ucfg);
+    ucfg.iterate_phdr_replacement = fn_to_void(cpp_unwind_iterate_phdr_replacement);
+    ucfg.log = cpp_unwind_log_cb;
+    ucfg.log_user = &g_cpp_unwind_logs;
+    TEST_CHECK(yukiconnector::unwind_bridge::configure(ucfg));
+
+    yukiconnector::unwind_bridge::Binding b1{};
+    TEST_CHECK(yukiconnector::unwind_bridge::attach(fn_to_void(probe_phdr), &b1));
+    TEST_CHECK(b1.count == 1U && yukiconnector::unwind_bridge::has_active_hooks());
+    TEST_CHECK(probe_phdr() > 0 && g_cpp_unwind_intercepts == 1 && g_cpp_unwind_logs >= 1);
+
+    yukiconnector::unwind_bridge::Binding b2{};
+    TEST_CHECK(yukiconnector::unwind_bridge::attach(fn_to_void(probe_phdr), &b2));
+    TEST_CHECK(b2.count == 1U && b2.ids[0] == b1.ids[0]);
+    TEST_CHECK(yukiconnector::unwind_bridge::detach(b1) && b1.count == 0U);
+    TEST_CHECK(yukiconnector::unwind_bridge::has_active_hooks());
+    TEST_CHECK(probe_phdr() > 0 && g_cpp_unwind_intercepts == 2);
+
+    TEST_CHECK(yukiconnector::unwind_bridge::detach(b2) && b2.count == 0U);
+    TEST_CHECK(!yukiconnector::unwind_bridge::has_active_hooks());
+    TEST_CHECK(probe_phdr() > 0 && g_cpp_unwind_intercepts == 2);
+    TEST_CHECK(yukiconnector::trim_idle_storage().ok());
+
+    {
+      yukiconnector::stealth::Operation op;
+      TEST_CHECK(static_cast<bool>(op));
+      TEST_CHECK(yukiconnector::stealth::capture_maps().ok());
+      bool pending = false;
+      yukiconnector::stealth::set_recovery(pending, true);
+      TEST_CHECK(pending && yukiconnector::stealth::recovery_pending());
+      yukiconnector::stealth::set_recovery(pending, false);
+      TEST_CHECK(!pending && !yukiconnector::stealth::recovery_pending());
+    }
+    {
+      yukiconnector::stealth::ExternalScope ext(1000U);
+      TEST_CHECK(static_cast<bool>(ext) && ext.error() == 0);
+    }
+
+    // [P2-9]: invalidated fork cache falls back immediately to unhook_diagnosed without recovery.
+    yukiconnector::unwind_bridge::Binding fb{};
+    TEST_CHECK(yukiconnector::unwind_bridge::attach(fn_to_void(probe_phdr), &fb));
+    const pid_t gc = yukiconnector::stealth::fork_process(rt.raw(), fork);
+    TEST_CHECK(gc >= 0);
+    if (gc == 0) {
+      TEST_CHECK(yukiconnector::stealth::cache_window_active());
+      {
+        yukiconnector::stealth::Operation op(yukiconnector::stealth::Access::Recover);
+        TEST_CHECK(static_cast<bool>(op));
+        yukiconnector::stealth::maps_cache() = {};
+      }
+      TEST_CHECK(yukiconnector::unwind_bridge::detach(fb));
+      TEST_CHECK(!yukiconnector::stealth::cache_window_active());
+      TEST_CHECK(!yukiconnector::stealth::recovery_pending());
+      _exit(0);
+    }
+    int gc_st = 0;
+    TEST_CHECK(waitpid(gc, &gc_st, 0) == gc && WIFEXITED(gc_st) && WEXITSTATUS(gc_st) == 0);
+    TEST_CHECK(yukiconnector::unwind_bridge::detach(fb));
+    // [P0-2]: seal blocks nested ExternalScope as well as fresh entry.
+    TEST_CHECK(yukiconnector::stealth::shutdown(rt.raw(), false));
+    TEST_CHECK(rt.shutdown().ok());
+    TEST_CHECK(dlclose(dso) == 0);
+    {
+      yukiconnector::stealth::ExternalScope outer(1000U);
+      TEST_CHECK(static_cast<bool>(outer));
+      {
+        yukiconnector::stealth::Operation op(yukiconnector::stealth::Access::Install);
+        TEST_CHECK(static_cast<bool>(op));
+        op.seal();
+      }
+      yukiconnector::stealth::ExternalScope nested(1000U);
+      TEST_CHECK(!static_cast<bool>(nested) && nested.error() == ECANCELED);
+      TEST_CHECK(!yukiconnector::stealth::dispatch_allowed());
+    }
+    _exit(0);
+  }
+  int status = 0;
+  TEST_CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
+
 int run_cpp_host_checks(const char* explicit_path) {
   (void)explicit_path;
   TEST_CHECK(yukiconnector::abi_version() == YUKICONNECTOR_C_ABI_VERSION);
   TEST_CHECK(yukiconnector::has_feature(yukiconnector::Feature::kForkCoordinator));
+  TEST_CHECK(yukiconnector::has_feature(yukiconnector::Feature::kStealthSession) ==
+             (YUKICONNECTOR_HAS_PLT != 0));
+  TEST_CHECK(yukiconnector::has_feature(yukiconnector::Feature::kUnwindBridge) ==
+             (YUKICONNECTOR_HAS_PLT != 0));
+  test_system_image_scope_wrapper();
 
 #if defined(YUKICONNECTOR_TEST_SHARED)
   yukiconnector::Runtime inactive;
@@ -1323,6 +1462,9 @@ int run_cpp_host_checks(const char* explicit_path) {
   (void)yukiconnector_test_file_backed_add(1, 2);
 
   // Fork-isolated tests run before parent touches YukiIhook or YukiLinker singletons.
+#if YUKICONNECTOR_HAS_PLT
+  test_stealth_and_unwind_cpp_in_child(explicit_path);
+#endif
 #if YUKICONNECTOR_HAS_IHOOK
   if (yukiihook::has_feature(yukiihook::Feature::kSymbolResolver)) {
     test_dispatcher_timeout_inheritance_in_child();
