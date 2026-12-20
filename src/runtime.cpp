@@ -55,6 +55,7 @@ struct yukiconnector_c_runtime {
   int provider_registered = 0;
 #if YUKICONNECTOR_HAS_LINKER
   yukiihook_c_image_observer* mux_pre_unmap_observer = nullptr;
+  uint8_t mux_observer_armed = 0U;
   yukiconnector::internal::PidSpinLock mux_pre_unmap_lock{};
   yukiconnector::internal::MuxPreUnmapFrame* mux_pre_unmap_head = nullptr;
 #endif
@@ -1113,6 +1114,9 @@ int32_t attach_linker_internal(yukiconnector_c_runtime* rt, yukilinker_c_runtime
       if (mobs_rc != YUKIIHOOK_C_SUCCESS && mobs_rc != YUKIIHOOK_C_FEATURE_DISABLED) {
         return rollback(set_ihook_error(out_err, mobs_rc));
       }
+      if (mobs_rc == YUKIIHOOK_C_SUCCESS && rt->mux_pre_unmap_observer != nullptr) {
+        rt->mux_observer_armed = 1U;
+      }
     }
 #endif
     yukilinker_c_image_observer_services obs{};
@@ -1487,6 +1491,14 @@ extern "C" int32_t yukiconnector_c_destroy(yukiconnector_c_runtime* rt,
 #endif
 
 #if YUKICONNECTOR_HAS_IHOOK
+#if YUKICONNECTOR_HAS_LINKER
+  if (rt->mux_observer_armed != 0U) {
+    if (active_connector_symbol_hooks() == 0U) {
+      yukiihook_c_linker_monitor_shutdown();
+    }
+    rt->mux_observer_armed = 0U;
+  }
+#endif
   if (rt->backend_managed != 0) {
     const int32_t be_rc = yukiihook_c_set_backend(&rt->saved_backend);
     if (be_rc != YUKIIHOOK_C_SUCCESS && be_rc != YUKIIHOOK_C_FORK_CHILD_UNAVAILABLE) {

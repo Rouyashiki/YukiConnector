@@ -559,6 +559,10 @@ void stealth_session_after_fork_child() noexcept;
 void stealth_session_adopt_managed_fork_child() noexcept;
 #endif
 
+#if YUKICONNECTOR_HAS_IHOOK
+[[nodiscard]] uint32_t active_connector_symbol_hooks() noexcept;
+#endif
+
 }  // namespace yukiconnector::internal
 
 #endif  // YUKICONNECTOR_INTERNAL_HPP_

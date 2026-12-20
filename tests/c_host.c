@@ -141,14 +141,16 @@ static void populate_base_config(yukiconnector_c_config* cfg, void* borrowed_lin
 #endif
 }
 
-#if !defined(YUKICONNECTOR_TEST_SHARED) && YUKICONNECTOR_HAS_IHOOK && YUKIIHOOK_ARCH_SUPPORTED
-static void* g_c_inline_orig = NULL;
-
+#if YUKICONNECTOR_HAS_IHOOK && YUKIIHOOK_ARCH_SUPPORTED
 static uint8_t c_qemu_patch_checked(uintptr_t addr, const void* expected, const void* replacement,
                                     size_t len, uint32_t flags, void* ud) {
   return yukiihook_c_userspace_patch_checked(addr, expected, replacement, len,
                                              flags | YUKIIHOOK_C_PATCH_FLAG_QUIESCED, ud);
 }
+#endif
+
+#if !defined(YUKICONNECTOR_TEST_SHARED) && YUKICONNECTOR_HAS_IHOOK && YUKIIHOOK_ARCH_SUPPORTED
+static void* g_c_inline_orig = NULL;
 
 #if defined(__arm__)
 extern int yukiconnector_test_a32_fn(int x);
@@ -240,7 +242,7 @@ static void* c_unwind_fork_race_worker(void* arg) {
 static void test_c_unwind_fork_and_recovery_concurrency(void) {
   yukiconnector_c_config cfg;
   yukiconnector_c_config_init(&cfg);
-  cfg.flags = YUKICONNECTOR_C_MANAGE_NONE;
+  cfg.flags = YUKICONNECTOR_C_MANAGE_NONE | YUKICONNECTOR_C_NO_OWNED_LINKER;
   yukiconnector_c_runtime* rt = NULL;
   yukiconnector_c_error_info err;
   yukiconnector_c_error_info_init(&err);
@@ -418,7 +420,7 @@ static void test_c_ext_drain_and_managed_fork_unwind(void) {
 
   yukiconnector_c_config cfg;
   yukiconnector_c_config_init(&cfg);
-  cfg.flags = YUKICONNECTOR_C_MANAGE_NONE;
+  cfg.flags = YUKICONNECTOR_C_MANAGE_NONE | YUKICONNECTOR_C_NO_OWNED_LINKER;
   yukiconnector_c_runtime* rt = NULL;
   yukiconnector_c_error_info err;
   yukiconnector_c_error_info_init(&err);
@@ -555,7 +557,7 @@ static void test_c_stealth_fork_and_seal_in_child(void) {
   if (child == 0) {
     yukiconnector_c_config cfg;
     yukiconnector_c_config_init(&cfg);
-    cfg.flags = YUKICONNECTOR_C_MANAGE_NONE;
+    cfg.flags = YUKICONNECTOR_C_MANAGE_NONE | YUKICONNECTOR_C_NO_OWNED_LINKER;
     yukiconnector_c_runtime* rt = NULL;
     yukiconnector_c_error_info err;
     yukiconnector_c_error_info_init(&err);
@@ -752,6 +754,18 @@ static int run_c_host_checks(void) {
   test_c_stealth_and_unwind();
 #endif
 
+#if YUKICONNECTOR_HAS_IHOOK && YUKIIHOOK_ARCH_SUPPORTED
+  const int under_qemu = getenv("YUKIIHOOK_UNDER_QEMU") != NULL;
+  if (under_qemu) {
+    yukiihook_c_patch_backend qbe;
+    memset(&qbe, 0, sizeof(qbe));
+    qbe.struct_size = sizeof(qbe);
+    qbe.kind = YUKIIHOOK_C_BACKEND_KERNEL;
+    qbe.patch_checked = c_qemu_patch_checked;
+    qbe.capabilities = YUKIIHOOK_C_BACKEND_CAP_NO_USERSPACE_QUIESCE;
+    C_CHECK(yukiihook_c_set_backend(&qbe) == YUKIIHOOK_C_SUCCESS);
+  }
+#endif
   void* borrowed_linker = NULL;
 #if YUKICONNECTOR_HAS_LINKER
   yukilinker_c_host_services svc;
@@ -1033,17 +1047,8 @@ static int run_c_host_checks(void) {
               sh == NULL && err.source == YUKICONNECTOR_C_SOURCE_IHOOK);
     }
 
-#if !defined(YUKICONNECTOR_TEST_SHARED) && YUKIIHOOK_ARCH_SUPPORTED
-    const int under_qemu = getenv("YUKIIHOOK_UNDER_QEMU") != NULL;
-    if (under_qemu) {
-      yukiihook_c_patch_backend qbe;
-      memset(&qbe, 0, sizeof(qbe));
-      qbe.struct_size = sizeof(qbe);
-      qbe.kind = YUKIIHOOK_C_BACKEND_KERNEL;
-      qbe.patch_checked = c_qemu_patch_checked;
-      qbe.capabilities = YUKIIHOOK_C_BACKEND_CAP_NO_USERSPACE_QUIESCE;
-      C_CHECK(yukiihook_c_set_backend(&qbe) == YUKIIHOOK_C_SUCCESS);
-    }
+#if YUKIIHOOK_ARCH_SUPPORTED
+#if !defined(YUKICONNECTOR_TEST_SHARED)
     yukiihook_c_install_options iopts;
     yukiihook_c_install_options_init(&iopts);
     iopts.pre_publish_trampoline_slot = &g_c_inline_orig;
@@ -1087,11 +1092,60 @@ static int run_c_host_checks(void) {
                 &err) == YUKICONNECTOR_C_OK &&
             yukiconnector_test_file_backed_add(9, 4) == baseline);
 #endif
+#endif
+    yukiihook_c_linker_monitor_shutdown();
     if (under_qemu) {
       yukiihook_c_drain_retired(1);
       C_CHECK(yukiihook_c_set_backend(NULL) == YUKIIHOOK_C_SUCCESS);
     }
+    yukiihook_c_clear_records();
     C_CHECK(yukiconnector_c_inline_drain_and_check_idle(1) == 1);
+#if YUKICONNECTOR_HAS_LINKER
+    {
+      yukiconnector_c_config mcfg;
+      populate_base_config(&mcfg, borrowed_linker);
+      mcfg.flags = YUKICONNECTOR_C_MANAGE_LINKER_OBSERVER | YUKICONNECTOR_C_MANAGE_IMAGE_PROVIDER;
+      yukiihook_c_patch_backend mbe;
+      if (under_qemu) {
+        memset(&mbe, 0, sizeof(mbe));
+        mbe.struct_size = sizeof(mbe);
+        mbe.kind = YUKIIHOOK_C_BACKEND_KERNEL;
+        mbe.patch_checked = c_qemu_patch_checked;
+        mbe.capabilities = YUKIIHOOK_C_BACKEND_CAP_NO_USERSPACE_QUIESCE;
+        mcfg.patch_backend = &mbe;
+      }
+      yukiconnector_c_runtime* mrt = NULL;
+      yukiconnector_c_error_info merr;
+      yukiconnector_c_error_info_init(&merr);
+      C_CHECK(yukiconnector_c_create(&mcfg, &mrt, &merr) == YUKICONNECTOR_C_OK && mrt != NULL);
+      C_CHECK(yukiihook_c_set_record_capacity(16U) == YUKIIHOOK_C_SUCCESS);
+      void* bad_orig = NULL;
+      yukiihook_c_hook* bad_hook = NULL;
+      C_CHECK(yukiconnector_c_inline_install(NULL, (void*)(uintptr_t)&bus_subscribe, NULL,
+                                             &bad_orig, &bad_hook,
+                                             &merr) == YUKICONNECTOR_C_NULL_POINTER);
+      yukiihook_c_flight_record recs[4];
+      size_t before_n = 0U;
+      C_CHECK(yukiihook_c_get_records(recs, 4U, &before_n) == YUKIIHOOK_C_SUCCESS &&
+              before_n >= 1U);
+      C_CHECK(yukiconnector_c_detach_linker(mrt, &merr) == YUKICONNECTOR_C_OK);
+      size_t after_detach_n = 0U;
+      C_CHECK(yukiihook_c_get_records(recs, 4U, &after_detach_n) == YUKIIHOOK_C_SUCCESS &&
+              after_detach_n >= before_n);
+      C_CHECK(yukiconnector_c_destroy(mrt, &merr) == YUKICONNECTOR_C_OK);
+      size_t after_destroy_n = 0U;
+      C_CHECK(yukiihook_c_get_records(recs, 4U, &after_destroy_n) == YUKIIHOOK_C_SUCCESS &&
+              after_destroy_n >= before_n);
+      yukiihook_c_linker_monitor_info minfo;
+      memset(&minfo, 0, sizeof(minfo));
+      minfo.struct_size = sizeof(minfo);
+      C_CHECK(yukiihook_c_get_linker_monitor_info(&minfo) == YUKIIHOOK_C_SUCCESS &&
+              minfo.native_hooks_mask == 0U &&
+              minfo.mode != YUKIIHOOK_C_LINKER_MONITOR_NATIVE_ACTIVE);
+      yukiihook_c_clear_records();
+      C_CHECK(yukiconnector_c_inline_drain_and_check_idle(1) == 1);
+    }
+#endif
 #endif
   }
 #endif

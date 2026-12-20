@@ -8,6 +8,23 @@
 namespace yukiconnector::internal {
 namespace {
 
+uint32_t g_active_connector_symbol_hooks = 0U;
+
+void note_symbol_hook_installed(int32_t rc) noexcept {
+  if (rc == YUKICONNECTOR_C_OK) {
+    (void)__atomic_fetch_add(&g_active_connector_symbol_hooks, 1U, __ATOMIC_RELEASE);
+  }
+}
+
+void note_symbol_hook_uninstalled(int32_t rc) noexcept {
+  if (rc != YUKIIHOOK_C_SUCCESS) return;
+  uint32_t cur = __atomic_load_n(&g_active_connector_symbol_hooks, __ATOMIC_RELAXED);
+  while (cur != 0U && !__atomic_compare_exchange_n(&g_active_connector_symbol_hooks, &cur,
+                                                   cur - 1U, false, __ATOMIC_RELEASE,
+                                                   __ATOMIC_RELAXED)) {
+  }
+}
+
 [[nodiscard]] bool prepare_forwarded_install_opts(const yukiihook_c_install_options* in_opts,
                                                   yukiihook_c_install_options* out_opts,
                                                   yukiihook_c_install_diagnostics* local_diag,
@@ -81,6 +98,10 @@ int32_t forward_symbol_op(const yukiihook_c_symbol_hook_options* options, uint32
 }
 
 }  // namespace
+uint32_t active_connector_symbol_hooks() noexcept {
+  return __atomic_load_n(&g_active_connector_symbol_hooks, __ATOMIC_ACQUIRE);
+}
+
 }  // namespace yukiconnector::internal
 
 extern "C" int32_t yukiconnector_c_inline_install(void* target, void* replacement,
@@ -194,11 +215,13 @@ extern "C" int32_t yukiconnector_c_symbol_install(const char* lib_name, const ch
                                                   yukiconnector_c_error_info* out_err) noexcept {
   if (out_original != nullptr) *out_original = nullptr;
   if (out_handle != nullptr) *out_handle = nullptr;
-  return yukiconnector::internal::forward_symbol_op(
+  const int32_t rc = yukiconnector::internal::forward_symbol_op(
       options, 0U, out_err, [&](const yukiihook_c_symbol_hook_options* eff) noexcept {
         return yukiihook_c_symbol_hook_install(lib_name, sym_name, replacement, eff, out_original,
                                                out_handle);
       });
+  yukiconnector::internal::note_symbol_hook_installed(rc);
+  return rc;
 }
 
 extern "C" int32_t yukiconnector_c_symbol_install_closure(
@@ -207,11 +230,13 @@ extern "C" int32_t yukiconnector_c_symbol_install_closure(
     yukiihook_c_symbol_hook** out_handle, yukiconnector_c_error_info* out_err) noexcept {
   if (out_original != nullptr) *out_original = nullptr;
   if (out_handle != nullptr) *out_handle = nullptr;
-  return yukiconnector::internal::forward_symbol_op(
+  const int32_t rc = yukiconnector::internal::forward_symbol_op(
       options, 0U, out_err, [&](const yukiihook_c_symbol_hook_options* eff) noexcept {
         return yukiihook_c_symbol_hook_install_closure(lib_name, sym_name, replacement, user_data,
                                                        eff, out_original, out_handle);
       });
+  yukiconnector::internal::note_symbol_hook_installed(rc);
+  return rc;
 }
 
 extern "C" int32_t yukiconnector_c_symbol_chain_add(const char* lib_name, const char* sym_name,
@@ -222,7 +247,7 @@ extern "C" int32_t yukiconnector_c_symbol_chain_add(const char* lib_name, const 
                                                     yukiconnector_c_error_info* out_err) noexcept {
   if (out_next_callable != nullptr) *out_next_callable = nullptr;
   if (out_handle != nullptr) *out_handle = nullptr;
-  return yukiconnector::internal::forward_symbol_op(
+  const int32_t rc = yukiconnector::internal::forward_symbol_op(
       options, YUKIIHOOK_C_SYM_HOOK_CHAIN, out_err,
       [&](const yukiihook_c_symbol_hook_options* eff) noexcept {
         return user_data != nullptr
@@ -232,6 +257,8 @@ extern "C" int32_t yukiconnector_c_symbol_chain_add(const char* lib_name, const 
                    : yukiihook_c_symbol_hook_install(lib_name, sym_name, replacement, eff,
                                                      out_next_callable, out_handle);
       });
+  yukiconnector::internal::note_symbol_hook_installed(rc);
+  return rc;
 }
 
 extern "C" int32_t yukiconnector_c_symbol_attach(const char* lib_name, const char* sym_name,
@@ -240,17 +267,20 @@ extern "C" int32_t yukiconnector_c_symbol_attach(const char* lib_name, const cha
                                                  yukiihook_c_symbol_hook** out_handle,
                                                  yukiconnector_c_error_info* out_err) noexcept {
   if (out_handle != nullptr) *out_handle = nullptr;
-  return yukiconnector::internal::forward_symbol_op(
+  const int32_t rc = yukiconnector::internal::forward_symbol_op(
       options, 0U, out_err, [&](const yukiihook_c_symbol_hook_options* eff) noexcept {
         return yukiihook_c_symbol_attach(lib_name, sym_name, listener, eff, out_handle);
       });
+  yukiconnector::internal::note_symbol_hook_installed(rc);
+  return rc;
 }
 
 extern "C" int32_t yukiconnector_c_symbol_uninstall(yukiihook_c_symbol_hook* handle,
                                                     uint32_t unhook_mode,
                                                     yukiconnector_c_error_info* out_err) noexcept {
-  return yukiconnector::internal::set_ihook_error(
-      out_err, yukiihook_c_symbol_hook_uninstall(handle, unhook_mode));
+  const int32_t ih_rc = yukiihook_c_symbol_hook_uninstall(handle, unhook_mode);
+  yukiconnector::internal::note_symbol_hook_uninstalled(ih_rc);
+  return yukiconnector::internal::set_ihook_error(out_err, ih_rc);
 }
 
 extern "C" int32_t yukiconnector_c_resolve_image_symbol(
@@ -272,6 +302,10 @@ extern "C" int32_t yukiconnector_c_enumerate_image_symbols(
 
 namespace yukiconnector::internal {
 int ihook_api_tu_anchor_ = 0;
+uint32_t active_connector_symbol_hooks() noexcept {
+  return __atomic_load_n(&g_active_connector_symbol_hooks, __ATOMIC_ACQUIRE);
+}
+
 }  // namespace yukiconnector::internal
 
 #endif  // YUKICONNECTOR_HAS_IHOOK
