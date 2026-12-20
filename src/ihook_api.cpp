@@ -19,9 +19,8 @@ void note_symbol_hook_installed(int32_t rc) noexcept {
 void note_symbol_hook_uninstalled(int32_t rc) noexcept {
   if (rc != YUKIIHOOK_C_SUCCESS) return;
   uint32_t cur = __atomic_load_n(&g_active_connector_symbol_hooks, __ATOMIC_RELAXED);
-  while (cur != 0U && !__atomic_compare_exchange_n(&g_active_connector_symbol_hooks, &cur,
-                                                   cur - 1U, false, __ATOMIC_RELEASE,
-                                                   __ATOMIC_RELAXED)) {
+  while (cur != 0U && !__atomic_compare_exchange_n(&g_active_connector_symbol_hooks, &cur, cur - 1U,
+                                                   false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
   }
 }
 
@@ -302,10 +301,6 @@ extern "C" int32_t yukiconnector_c_enumerate_image_symbols(
 
 namespace yukiconnector::internal {
 int ihook_api_tu_anchor_ = 0;
-uint32_t active_connector_symbol_hooks() noexcept {
-  return __atomic_load_n(&g_active_connector_symbol_hooks, __ATOMIC_ACQUIRE);
-}
-
 }  // namespace yukiconnector::internal
 
 #endif  // YUKICONNECTOR_HAS_IHOOK
