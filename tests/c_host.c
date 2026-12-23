@@ -668,7 +668,107 @@ static void test_c_stealth_fork_and_seal_in_child(void) {
 }
 #endif
 
+struct COpSerialCtx {
+  volatile int waited_entered;
+  volatile int waited_ok;
+};
+
+struct CExtDrainWaitCtx {
+  volatile int entered;
+  int owner;
+  int err;
+};
+
+static void* c_ext_drain_wait_worker(void* opaque) {
+  struct CExtDrainWaitCtx* c = (struct CExtDrainWaitCtx*)opaque;
+  c->entered = yukiconnector_c_stealth_external_enter(1000U, &c->owner, &c->err);
+  return NULL;
+}
+
+static void* c_op_waiter_worker(void* arg) {
+  struct COpSerialCtx* ctx = (struct COpSerialCtx*)arg;
+  __atomic_store_n(&ctx->waited_entered, 1, __ATOMIC_RELEASE);
+  const int ok = yukiconnector_c_stealth_operation_enter(YUKICONNECTOR_C_STEALTH_INSTALL);
+  __atomic_store_n(&ctx->waited_ok, ok, __ATOMIC_RELEASE);
+  if (ok != 0) yukiconnector_c_stealth_operation_leave();
+  return NULL;
+}
+
+static void test_c_stealth_operation_serialization(void) {
+#if YUKICONNECTOR_HAS_PLT
+  /* Run in isolated fork children because seal() and ExternalScope drain failure are sticky. */
+  {
+    const pid_t child = fork();
+    C_CHECK(child >= 0);
+    if (child == 0) {
+      struct COpSerialCtx ctx;
+      memset(&ctx, 0, sizeof(ctx));
+      C_CHECK(yukiconnector_c_stealth_operation_enter(YUKICONNECTOR_C_STEALTH_INSTALL) == 1);
+      pthread_t waiter;
+      C_CHECK(pthread_create(&waiter, NULL, c_op_waiter_worker, &ctx) == 0);
+      while (__atomic_load_n(&ctx.waited_entered, __ATOMIC_ACQUIRE) == 0) sched_yield();
+      usleep(20000);
+      if (__atomic_load_n(&ctx.waited_ok, __ATOMIC_ACQUIRE) != 0) _exit(10);
+      yukiconnector_c_stealth_operation_leave();
+      C_CHECK(pthread_join(waiter, NULL) == 0);
+      if (__atomic_load_n(&ctx.waited_ok, __ATOMIC_ACQUIRE) != 1) _exit(11);
+      _exit(0);
+    }
+    int st = 0;
+    C_CHECK(waitpid(child, &st, 0) == child && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  }
+  {
+    const pid_t child = fork();
+    C_CHECK(child >= 0);
+    if (child == 0) {
+      struct COpSerialCtx ctx;
+      memset(&ctx, 0, sizeof(ctx));
+      C_CHECK(yukiconnector_c_stealth_operation_enter(YUKICONNECTOR_C_STEALTH_INSTALL) == 1);
+      pthread_t waiter;
+      C_CHECK(pthread_create(&waiter, NULL, c_op_waiter_worker, &ctx) == 0);
+      while (__atomic_load_n(&ctx.waited_entered, __ATOMIC_ACQUIRE) == 0) sched_yield();
+      usleep(20000);
+      yukiconnector_c_stealth_operation_seal();
+      C_CHECK(pthread_join(waiter, NULL) == 0);
+      yukiconnector_c_stealth_operation_leave();
+      if (__atomic_load_n(&ctx.waited_ok, __ATOMIC_ACQUIRE) != 0) _exit(12);
+      _exit(0);
+    }
+    int st = 0;
+    C_CHECK(waitpid(child, &st, 0) == child && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  }
+  {
+    const pid_t child = fork();
+    C_CHECK(child >= 0);
+    if (child == 0) {
+      struct COpSerialCtx ctx;
+      memset(&ctx, 0, sizeof(ctx));
+      struct CExtDrainWaitCtx ext;
+      memset(&ext, 0, sizeof(ext));
+      C_CHECK(yukiconnector_c_stealth_operation_enter(YUKICONNECTOR_C_STEALTH_INSTALL) == 1);
+      pthread_t waiter;
+      C_CHECK(pthread_create(&waiter, NULL, c_op_waiter_worker, &ctx) == 0);
+      while (__atomic_load_n(&ctx.waited_entered, __ATOMIC_ACQUIRE) == 0) sched_yield();
+      usleep(20000);
+      /* Start ExternalScope on a helper thread so kDraining wakes and rejects the waiter. */
+      pthread_t drainer;
+      C_CHECK(pthread_create(&drainer, NULL, c_ext_drain_wait_worker, &ext) == 0);
+      C_CHECK(pthread_join(waiter, NULL) == 0);
+      if (__atomic_load_n(&ctx.waited_ok, __ATOMIC_ACQUIRE) != 0) _exit(13);
+      yukiconnector_c_stealth_operation_leave();
+      C_CHECK(pthread_join(drainer, NULL) == 0);
+      if (ext.entered != 1 || ext.owner != 1 || ext.err != 0) _exit(14);
+      yukiconnector_c_stealth_external_leave(ext.owner);
+      _exit(0);
+    }
+    int st = 0;
+    C_CHECK(waitpid(child, &st, 0) == child && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  }
+#endif
+}
+
 static void test_c_stealth_and_unwind(void) {
+  test_c_stealth_operation_serialization();
   C_CHECK(yukiconnector_c_stealth_dispatch_allowed() == 1);
   C_CHECK(yukiconnector_c_stealth_operation_enter(99U) == 0);
   C_CHECK(yukiconnector_c_stealth_operation_enter(YUKICONNECTOR_C_STEALTH_INSTALL) == 1);

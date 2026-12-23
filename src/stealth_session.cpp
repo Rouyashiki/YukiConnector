@@ -35,6 +35,7 @@ constexpr uint64_t kCacheExhausted = UINT64_MAX - 1U;
 
 std::atomic<uint64_t> g_admission{0U};
 std::atomic<uint32_t> g_operation_epoch{0U};
+std::atomic<uint32_t> g_operation_waiters{0U};
 std::atomic<pid_t> g_owner_pid{0};
 std::atomic<size_t> g_pending_recoveries{0U};
 std::atomic<bool> g_sealed{false};
@@ -86,19 +87,22 @@ std::atomic<pid_t (*)(void)> g_underlying_fork{nullptr};
   return g_owner_pid.load(std::memory_order_acquire) == current;
 }
 
+void wake_operation_waiters() noexcept {
+  const int saved = errno;
+  (void)g_operation_epoch.fetch_add(1U, std::memory_order_acq_rel);
+  (void)syscall(SYS_futex, &g_operation_epoch, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+  errno = saved;
+}
+
 void release_operation() noexcept {
   const uint64_t thread = current_tid_u64();
   uint64_t state = g_admission.load(std::memory_order_acquire);
   for (;;) {
     if ((state & kThreadMask) != thread) return;
-    if (g_admission.compare_exchange_weak(state, state & ~kThreadMask, std::memory_order_acq_rel,
+    if (g_admission.compare_exchange_weak(state, state & ~kThreadMask, std::memory_order_seq_cst,
                                           std::memory_order_acquire)) {
-      if ((state & kDraining) != 0U) {
-        const int saved = errno;
-        (void)g_operation_epoch.fetch_add(1U, std::memory_order_release);
-        (void)syscall(SYS_futex, &g_operation_epoch, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr,
-                      0);
-        errno = saved;
+      if ((state & kDraining) != 0U || g_operation_waiters.load(std::memory_order_seq_cst) != 0U) {
+        wake_operation_waiters();
       }
       return;
     }
@@ -217,12 +221,37 @@ struct ScopedOperation {
 extern "C" int yukiconnector_c_stealth_operation_enter(uint32_t access) noexcept {
   if (access > YUKICONNECTOR_C_STEALTH_FORK || !own_process()) return 0;
   const uint64_t thread = current_tid_u64();
-  uint64_t state = g_admission.load(std::memory_order_acquire);
   for (;;) {
-    if ((state & (kThreadMask | kDraining)) != 0U ||
+    uint64_t state = g_admission.load(std::memory_order_acquire);
+    if ((state & kThreadMask) == thread || (state & kDraining) != 0U ||
         ((state & kDispatchFailed) != 0U && access != YUKICONNECTOR_C_STEALTH_FORK) ||
-        (external_thread(state) != 0U && external_thread(state) != thread)) {
+        (external_thread(state) != 0U && external_thread(state) != thread) ||
+        (g_sealed.load(std::memory_order_acquire) && access != YUKICONNECTOR_C_STEALTH_RETIRE) ||
+        ((access == YUKICONNECTOR_C_STEALTH_INSTALL || access == YUKICONNECTOR_C_STEALTH_FORK) &&
+         g_pending_recoveries.load(std::memory_order_acquire) != 0U)) {
       return 0;
+    }
+    if ((state & kThreadMask) != 0U) {
+      const int saved = errno;
+      const uint32_t epoch = g_operation_epoch.load(std::memory_order_acquire);
+      (void)g_operation_waiters.fetch_add(1U, std::memory_order_seq_cst);
+      const uint64_t recheck = g_admission.load(std::memory_order_seq_cst);
+      const bool should_wait =
+          (recheck & kThreadMask) != 0U && (recheck & kThreadMask) != thread &&
+          (recheck & kDraining) == 0U &&
+          ((recheck & kDispatchFailed) == 0U || access == YUKICONNECTOR_C_STEALTH_FORK) &&
+          (external_thread(recheck) == 0U || external_thread(recheck) == thread) &&
+          (!g_sealed.load(std::memory_order_seq_cst) || access == YUKICONNECTOR_C_STEALTH_RETIRE) &&
+          ((access != YUKICONNECTOR_C_STEALTH_INSTALL && access != YUKICONNECTOR_C_STEALTH_FORK) ||
+           g_pending_recoveries.load(std::memory_order_seq_cst) == 0U) &&
+          g_operation_epoch.load(std::memory_order_seq_cst) == epoch;
+      if (should_wait) {
+        (void)syscall(SYS_futex, &g_operation_epoch, FUTEX_WAIT_PRIVATE, epoch, nullptr, nullptr,
+                      0);
+      }
+      (void)g_operation_waiters.fetch_sub(1U, std::memory_order_acq_rel);
+      errno = saved;
+      continue;
     }
     if (g_admission.compare_exchange_weak(state, state | thread, std::memory_order_acq_rel,
                                           std::memory_order_acquire)) {
@@ -241,7 +270,10 @@ extern "C" int yukiconnector_c_stealth_operation_enter(uint32_t access) noexcept
 extern "C" void yukiconnector_c_stealth_operation_leave(void) noexcept { release_operation(); }
 
 extern "C" void yukiconnector_c_stealth_operation_seal(void) noexcept {
-  g_sealed.store(true, std::memory_order_release);
+  g_sealed.store(true, std::memory_order_seq_cst);
+  if (g_operation_waiters.load(std::memory_order_seq_cst) != 0U) {
+    wake_operation_waiters();
+  }
 }
 
 extern "C" int yukiconnector_c_stealth_external_enter(uint32_t timeout_ms, int* out_owner,
@@ -275,8 +307,11 @@ extern "C" int yukiconnector_c_stealth_external_enter(uint32_t timeout_ms, int* 
         break;
       }
       if (g_admission.compare_exchange_weak(state, state | (thread << 31) | kDraining,
-                                            std::memory_order_acq_rel, std::memory_order_acquire)) {
+                                            std::memory_order_seq_cst, std::memory_order_acquire)) {
         owner = true;
+        if (g_operation_waiters.load(std::memory_order_seq_cst) != 0U) {
+          wake_operation_waiters();
+        }
         break;
       }
     }
@@ -291,7 +326,10 @@ extern "C" int yukiconnector_c_stealth_external_enter(uint32_t timeout_ms, int* 
       }
     }
     if (error != 0) {
-      (void)g_admission.fetch_or(kDispatchFailed, std::memory_order_acq_rel);
+      (void)g_admission.fetch_or(kDispatchFailed, std::memory_order_seq_cst);
+      if (g_operation_waiters.load(std::memory_order_seq_cst) != 0U) {
+        wake_operation_waiters();
+      }
       if (owner) {
         (void)g_admission.fetch_and(~(kExternalMask | kDraining), std::memory_order_release);
         owner = false;
@@ -328,7 +366,10 @@ extern "C" void yukiconnector_c_stealth_set_recovery(int* owner_pending, int pen
   const int prev_val = __atomic_exchange_n(owner_pending, next_val, __ATOMIC_ACQ_REL);
   if ((prev_val != 0) == (next_val != 0)) return;
   if (next_val != 0) {
-    (void)g_pending_recoveries.fetch_add(1U, std::memory_order_acq_rel);
+    (void)g_pending_recoveries.fetch_add(1U, std::memory_order_seq_cst);
+    if (g_operation_waiters.load(std::memory_order_seq_cst) != 0U) {
+      wake_operation_waiters();
+    }
     return;
   }
   const size_t cur = g_pending_recoveries.load(std::memory_order_relaxed);
@@ -502,6 +543,7 @@ extern "C" pid_t yukiconnector_c_stealth_fork(
     }
     g_admission.store(child_state, std::memory_order_release);
     g_operation_epoch.store(0U, std::memory_order_release);
+    g_operation_waiters.store(0U, std::memory_order_release);
     g_owner_pid.store(getpid(), std::memory_order_release);
     if (safe_hooks.post_child_callbacks != nullptr) {
       safe_hooks.post_child_callbacks(safe_hooks.user);
@@ -548,6 +590,7 @@ void stealth_session_after_fork_child() noexcept {
   g_recovery_lock.reset_after_fork_child();
   g_stealth_fork_in_flight = 0U;
   g_stealth_fork_owner_tid = 0U;
+  g_operation_waiters.store(0U, std::memory_order_release);
   if (g_stealth_fork_child_pid.load(std::memory_order_acquire) != getpid()) {
     g_stealth_fork_child_pid.store(0, std::memory_order_release);
   }
@@ -559,6 +602,7 @@ void stealth_session_adopt_managed_fork_child() noexcept {
   const uint64_t inherited = g_admission.load(std::memory_order_acquire);
   g_admission.store(inherited & kDispatchFailed, std::memory_order_release);
   g_operation_epoch.store(0U, std::memory_order_release);
+  g_operation_waiters.store(0U, std::memory_order_release);
   if (g_owner_pid.load(std::memory_order_acquire) != 0) {
     g_owner_pid.store(getpid(), std::memory_order_release);
   }
