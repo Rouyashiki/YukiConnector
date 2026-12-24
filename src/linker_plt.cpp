@@ -169,7 +169,7 @@ bool pop_unloading_cache_locked(yukiconnector_c_rule_driver* drv, uint64_t insta
   for (size_t i = 0U; i < kUnloadingCacheCap; ++i) {
     if (drv->unloading_cache[i].instance_token == instance_token) {
       apply_cached(drv->unloading_cache[i]);
-      std::memset(&drv->unloading_cache[i], 0, sizeof(drv->unloading_cache[i]));
+      drv->unloading_cache[i] = {};
       return true;
     }
   }
@@ -186,6 +186,14 @@ bool pop_unloading_cache_locked(yukiconnector_c_rule_driver* drv, uint64_t insta
   }
   return false;
 }
+
+[[nodiscard]] bool binding_state_is_live(uint32_t state) noexcept {
+  return state == YUKIPLT_C_RULE_INSTALLED || state == YUKIPLT_C_RULE_INDETERMINATE ||
+         state == YUKIPLT_C_RULE_RESTORE_FAILED || state == YUKIPLT_C_RULE_ABANDONED;
+}
+
+void release_absent_system_bindings_locked(yukiconnector_c_rule_driver* drv, uintptr_t bias_filter,
+                                           bool match_bias) noexcept;
 
 #if YUKICONNECTOR_HAS_IHOOK
 [[nodiscard]] TrackedSlotEntry* slot_entries_locked(yukiconnector_c_rule_driver* drv) noexcept {
@@ -304,11 +312,6 @@ void free_closure_node_strings(OwnedClosureRuleNode* n) noexcept {
   return true;
 }
 
-[[nodiscard]] bool binding_state_is_live(uint32_t state) noexcept {
-  return state == YUKIPLT_C_RULE_INSTALLED || state == YUKIPLT_C_RULE_INDETERMINATE ||
-         state == YUKIPLT_C_RULE_RESTORE_FAILED || state == YUKIPLT_C_RULE_ABANDONED;
-}
-
 // Snapshots live YukiPLT rule bindings once using stack storage with heap fallback; returns false
 // only if snapshot/allocation fails (so fail-safe callers can assume conservatively busy).
 template <typename Visitor>
@@ -323,14 +326,15 @@ template <typename Visitor>
   char inline_text[2048]{};
   size_t req_cnt = 0U;
   size_t req_txt = 0U;
+  size_t recs_cap = 16U;
   yukiplt_c_binding_record* heap_recs = nullptr;
   char* heap_text = nullptr;
   const yukiplt_c_binding_record* recs = inline_recs;
 
   yukiplt_c_error cp_err = yukiplt_c_bindings_copy(&bindings, inline_recs, 16U, inline_text,
                                                    sizeof(inline_text), &req_cnt, &req_txt);
-  if (cp_err.code == YUKIPLT_C_OUT_OF_BOUNDS) {
-    const size_t alloc_cnt = req_cnt != 0U ? req_cnt : 1U;
+  if (cp_err.code == YUKIPLT_C_OUT_OF_BOUNDS && req_cnt != 0U) {
+    const size_t alloc_cnt = req_cnt;
     const size_t alloc_txt = req_txt != 0U ? req_txt : 1U;
     heap_recs = static_cast<yukiplt_c_binding_record*>(
         std::calloc(alloc_cnt, sizeof(yukiplt_c_binding_record)));
@@ -339,11 +343,13 @@ template <typename Visitor>
       cp_err = yukiplt_c_bindings_copy(&bindings, heap_recs, alloc_cnt, heap_text, alloc_txt,
                                        &req_cnt, &req_txt);
       recs = heap_recs;
+      recs_cap = alloc_cnt;
     }
   }
   const bool ok = (cp_err.code == YUKIPLT_C_SUCCESS);
   if (ok) {
-    for (size_t i = 0U; i < req_cnt; ++i) {
+    const size_t cnt = req_cnt < recs_cap ? req_cnt : recs_cap;
+    for (size_t i = 0U; i < cnt; ++i) {
       if (binding_state_is_live(recs[i].state) && visit(recs[i])) break;
     }
   }
@@ -587,28 +593,32 @@ void prepublish_owned_closures_for_refresh_locked(yukiconnector_c_rule_driver* d
     char inline_txt[2048]{};
     size_t req_cnt = 0U;
     size_t req_txt = 0U;
+    size_t imgs_cap = 8U;
     yukiplt_c_image_record* heap_imgs = nullptr;
     char* heap_txt = nullptr;
     const yukiplt_c_image_record* imgs = inline_imgs;
     yukiplt_c_error cp_err = yukiplt_c_image_list_copy(&list, inline_imgs, 8U, inline_txt,
                                                        sizeof(inline_txt), &req_cnt, &req_txt);
     if (cp_err.code == YUKIPLT_C_OUT_OF_BOUNDS && req_cnt != 0U) {
+      const size_t alloc_cnt = req_cnt;
       const size_t alloc_txt = req_txt != 0U ? req_txt : 1U;
       heap_imgs = static_cast<yukiplt_c_image_record*>(
-          std::calloc(req_cnt, sizeof(yukiplt_c_image_record)));
+          std::calloc(alloc_cnt, sizeof(yukiplt_c_image_record)));
       heap_txt = static_cast<char*>(std::calloc(alloc_txt, 1U));
       if (heap_imgs != nullptr && heap_txt != nullptr) {
-        cp_err = yukiplt_c_image_list_copy(&list, heap_imgs, req_cnt, heap_txt, alloc_txt, &req_cnt,
-                                           &req_txt);
+        cp_err = yukiplt_c_image_list_copy(&list, heap_imgs, alloc_cnt, heap_txt, alloc_txt,
+                                           &req_cnt, &req_txt);
         imgs = heap_imgs;
+        imgs_cap = alloc_cnt;
       }
     }
     if (cp_err.code == YUKIPLT_C_SUCCESS) {
+      const size_t img_cnt = req_cnt < imgs_cap ? req_cnt : imgs_cap;
       if (n->split_by_bias) {
         for (ClosureBiasSubRule* s = n->sub_rules; s != nullptr; s = s->next) {
           if (s->sub_rule_id == 0ULL || s->is_private != 0U) continue;
           bool still_matches = false;
-          for (size_t i = 0U; i < req_cnt; ++i) {
+          for (size_t i = 0U; i < img_cnt; ++i) {
             if (imgs[i].image.load_bias == s->load_bias) {
               still_matches = true;
               break;
@@ -616,11 +626,11 @@ void prepublish_owned_closures_for_refresh_locked(yukiconnector_c_rule_driver* d
           }
           if (!still_matches) retire_bias_subrule_locked(drv, s);
         }
-        for (size_t i = 0U; i < req_cnt; ++i) {
+        for (size_t i = 0U; i < img_cnt; ++i) {
           ensure_bias_subrule_for_image_locked(drv, n, &imgs[i].image);
         }
       } else {
-        for (size_t i = 0U; i < req_cnt; ++i) {
+        for (size_t i = 0U; i < img_cnt; ++i) {
           void* val = nullptr;
           if (peek_got_in_verified_phdr(&imgs[i].image, &n->fn_sel, &val) && val != nullptr &&
               !is_node_stub_entry(n, val)) {
@@ -942,6 +952,9 @@ int32_t on_ihook_image_event(uint32_t event, const yukiihook_c_image_view* view,
       run_with_dl_order([&]() noexcept {
         drv->lock.lock();
         if (__atomic_load_n(&drv->active, __ATOMIC_RELAXED) != 0 && drv->rules.token != 0ULL) {
+          if (is_unmapped_no_phdr) {
+            release_absent_system_bindings_locked(drv, view->load_bias, view->load_bias != 0U);
+          }
           prepublish_owned_closures_for_refresh_locked(drv);
           yukiplt_c_rule_report rep{};
           drv->last_plt_error = yukiplt_c_rules_refresh(&drv->rules, &rep);
@@ -1010,6 +1023,148 @@ int32_t on_ihook_image_event(uint32_t event, const yukiihook_c_image_view* view,
   return YUKIIHOOK_C_SUCCESS;
 }
 #endif  // YUKICONNECTOR_HAS_IHOOK
+
+void release_absent_system_bindings_locked(yukiconnector_c_rule_driver* drv, uintptr_t bias_filter,
+                                           bool match_bias) noexcept {
+  if (drv == nullptr || drv->rules.token == 0ULL) return;
+  yukiplt_c_bindings bindings{};
+  if (yukiplt_c_rules_snapshot_bindings(&drv->rules, &bindings).code != YUKIPLT_C_SUCCESS) {
+    return;
+  }
+  yukiplt_c_binding_record inline_recs[16]{};
+  char inline_text[2048]{};
+  size_t req_cnt = 0U;
+  size_t req_txt = 0U;
+  size_t recs_cap = 16U;
+  size_t text_cap = sizeof(inline_text);
+  yukiplt_c_binding_record* heap_recs = nullptr;
+  char* heap_text = nullptr;
+  const yukiplt_c_binding_record* recs = inline_recs;
+  const char* text = inline_text;
+
+  yukiplt_c_error cp_err = yukiplt_c_bindings_copy(&bindings, inline_recs, 16U, inline_text,
+                                                   sizeof(inline_text), &req_cnt, &req_txt);
+  if (cp_err.code == YUKIPLT_C_OUT_OF_BOUNDS && req_cnt != 0U) {
+    const size_t alloc_cnt = req_cnt;
+    const size_t alloc_txt = req_txt != 0U ? req_txt : 1U;
+    heap_recs = static_cast<yukiplt_c_binding_record*>(
+        std::calloc(alloc_cnt, sizeof(yukiplt_c_binding_record)));
+    heap_text = static_cast<char*>(std::calloc(alloc_txt, 1U));
+    if (heap_recs != nullptr && heap_text != nullptr) {
+      cp_err = yukiplt_c_bindings_copy(&bindings, heap_recs, alloc_cnt, heap_text, alloc_txt,
+                                       &req_cnt, &req_txt);
+      recs = heap_recs;
+      recs_cap = alloc_cnt;
+      text = heap_text;
+      text_cap = alloc_txt;
+    }
+  }
+  (void)yukiplt_c_bindings_destroy(&bindings);
+
+  struct SystemBindingCandidate {
+    yukiplt_c_image image;
+    const char* path;
+    size_t path_len;
+    uint8_t live;
+  };
+  SystemBindingCandidate inline_cands[16]{};
+  SystemBindingCandidate* cands = inline_cands;
+  size_t count = 0U;
+  size_t cap = 16U;
+  bool heap_cands = false;
+
+  if (cp_err.code == YUKIPLT_C_SUCCESS) {
+    const size_t rec_cnt = req_cnt < recs_cap ? req_cnt : recs_cap;
+    for (size_t k = 0U; k < rec_cnt; ++k) {
+      const yukiplt_c_binding_record& r = recs[k];
+      if (!binding_state_is_live(r.state) || r.image.instance_token != 0ULL) continue;
+      if (match_bias && r.image.load_bias != bias_filter) continue;
+      const bool valid_ref = (r.path.offset < text_cap && r.path.length < text_cap - r.path.offset);
+      const char* r_path = valid_ref ? (text + r.path.offset) : "";
+      const size_t r_len = valid_ref ? r.path.length : 0U;
+      bool dup = false;
+      for (size_t i = 0U; i < count; ++i) {
+        if (cands[i].image.load_bias == r.image.load_bias &&
+            cands[i].image.program_headers == r.image.program_headers &&
+            cands[i].image.program_header_count == r.image.program_header_count &&
+            cands[i].path_len == r_len &&
+            (r_len == 0U || std::memcmp(cands[i].path, r_path, r_len) == 0)) {
+          dup = true;
+          break;
+        }
+      }
+      if (dup) continue;
+      if (count == cap) {
+        if (cap > (SIZE_MAX / (2U * sizeof(SystemBindingCandidate)))) break;
+        const size_t next_cap = cap != 0U ? cap * 2U : 16U;
+        auto* grown = static_cast<SystemBindingCandidate*>(
+            std::calloc(next_cap, sizeof(SystemBindingCandidate)));
+        if (grown == nullptr) break;
+        std::memcpy(grown, cands, count * sizeof(SystemBindingCandidate));
+        if (heap_cands) std::free(cands);
+        cands = grown;
+        cap = next_cap;
+        heap_cands = true;
+      }
+      cands[count++] = {r.image, r_path, r_len, 0U};
+    }
+  }
+
+  if (count != 0U) {
+    struct LiveCheckCtx {
+      SystemBindingCandidate* cands;
+      size_t count;
+    } lctx{cands, count};
+    (void)system_iterate_phdr(
+        [](struct dl_phdr_info* info, size_t, void* raw) -> int {
+          auto* c = static_cast<LiveCheckCtx*>(raw);
+          if (info == nullptr || info->dlpi_phdr == nullptr || info->dlpi_phnum == 0U) return 0;
+          const uintptr_t bias = static_cast<uintptr_t>(info->dlpi_addr);
+          const char* dl_name = info->dlpi_name != nullptr ? info->dlpi_name : "";
+          const size_t dl_len = std::strlen(dl_name);
+          for (size_t i = 0U; i < c->count; ++i) {
+            if (c->cands[i].image.load_bias == bias &&
+                c->cands[i].image.program_headers == static_cast<const void*>(info->dlpi_phdr) &&
+                c->cands[i].image.program_header_count == static_cast<size_t>(info->dlpi_phnum) &&
+                c->cands[i].path_len == dl_len &&
+                (dl_len == 0U || std::memcmp(c->cands[i].path, dl_name, dl_len) == 0)) {
+              c->cands[i].live = 1U;
+            }
+          }
+          return 0;
+        },
+        &lctx);
+
+    for (size_t i = 0U; i < count; ++i) {
+      if (cands[i].live != 0U) continue;
+      bool already_released = false;
+      for (size_t j = 0U; j < i; ++j) {
+        if (cands[j].live == 0U && cands[j].image.load_bias == cands[i].image.load_bias &&
+            cands[j].image.program_headers == cands[i].image.program_headers &&
+            cands[j].image.program_header_count == cands[i].image.program_header_count) {
+          already_released = true;
+          break;
+        }
+      }
+      if (already_released) continue;
+      yukiplt_c_rule_report rep{};
+      const yukiplt_c_error rel_err =
+          yukiplt_c_rules_release_image(&drv->rules, &cands[i].image, &rep);
+      (void)yukiplt_c_rule_report_destroy(&rep);
+#if YUKICONNECTOR_HAS_IHOOK
+      if (rel_err.code == YUKIPLT_C_SUCCESS || rel_err.code == YUKIPLT_C_IMAGE_INVALIDATED) {
+        retire_subrules_at_bias_locked(drv, cands[i].image.load_bias, /*private_only=*/false);
+      }
+#else
+      (void)rel_err;
+#endif
+    }
+  }
+
+  if (heap_cands) std::free(cands);
+  std::free(heap_recs);
+  std::free(heap_text);
+}
 
 template <typename Fn>
 int32_t run_active_rule_op(yukiconnector_c_rule_driver* drv, yukiconnector_c_error_info* out_err,
@@ -1241,7 +1396,7 @@ extern "C" int32_t yukiconnector_c_rule_driver_destroy(
     const bool closures_done = release_all_owned_closures_locked(drv, unhooked_cleanly);
     std::free(drv->heap_slots);
     drv->heap_slots = nullptr;
-    std::memset(drv->inline_slots, 0, sizeof(drv->inline_slots));
+    for (auto& slot : drv->inline_slots) slot = {};
     drv->slot_count = 0U;
     drv->slot_capacity = 16U;
     if (!closures_done) {
@@ -1252,7 +1407,7 @@ extern "C" int32_t yukiconnector_c_rule_driver_destroy(
 #else
     (void)unhooked_cleanly;
 #endif
-    std::memset(drv->unloading_cache, 0, sizeof(drv->unloading_cache));
+    for (auto& entry : drv->unloading_cache) entry = {};
     free_unloading_overflow_locked(drv);
     drv->unloading_cursor = 0U;
     ready_to_free = true;
@@ -1374,6 +1529,7 @@ extern "C" int32_t yukiconnector_c_rule_driver_refresh(
     yukiconnector_c_rule_driver* drv, yukiconnector_c_error_info* out_err) noexcept {
   using namespace yukiconnector::internal;
   return run_active_rule_op(drv, out_err, [&](yukiconnector_c_error_info* err) noexcept {
+    release_absent_system_bindings_locked(drv, 0U, /*match_bias=*/false);
 #if YUKICONNECTOR_HAS_IHOOK
     prepublish_owned_closures_for_refresh_locked(drv);
 #endif

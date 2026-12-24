@@ -297,6 +297,14 @@ extern "C" int32_t yukiconnector_c_enumerate_image_symbols(
       out_err, yukiihook_c_enumerate_image_symbols(view, resolve_flags, visitor, user_data));
 }
 
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+extern "C" int32_t yukiconnector_c_register_unwind_provider(
+    const yukiihook_c_unwind_provider* provider, yukiconnector_c_error_info* out_err) noexcept {
+  return yukiconnector::internal::set_ihook_error(out_err,
+                                                  yukiihook_c_register_unwind_provider(provider));
+}
+#endif
+
 #else
 
 namespace yukiconnector::internal {

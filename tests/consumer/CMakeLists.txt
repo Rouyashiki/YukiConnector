@@ -2,6 +2,10 @@
 # Copyright 2026 Rouyashiki <https://rouyashiki.org>
 
 cmake_minimum_required(VERSION 3.22)
+if(DEFINED CMAKE_BUILD_TYPE AND NOT "${CMAKE_BUILD_TYPE}" STREQUAL "" AND
+   NOT DEFINED CMAKE_TRY_COMPILE_CONFIGURATION)
+  set(CMAKE_TRY_COMPILE_CONFIGURATION "${CMAKE_BUILD_TYPE}")
+endif()
 set(YUKICONNECTOR_CONSUMER_LANGUAGE CXX CACHE STRING "C or CXX")
 project(YukiConnectorConsumer LANGUAGES C CXX)
 
@@ -39,6 +43,9 @@ elseif(YUKICONNECTOR_RUNTIME_FORM STREQUAL "sources")
     endif()
   endforeach()
   target_sources(core PRIVATE ${YUKICONNECTOR_SOURCES})
+  if(YUKICONNECTOR_EMBED_COMPILE_OPTIONS)
+    target_compile_options(core PRIVATE ${YUKICONNECTOR_EMBED_COMPILE_OPTIONS})
+  endif()
   target_include_directories(core PRIVATE ${YUKICONNECTOR_INCLUDE_DIRS})
   target_compile_definitions(core PRIVATE ${YUKICONNECTOR_EMBED_DEFINITIONS})
   target_link_libraries(core PRIVATE Threads::Threads ${CMAKE_DL_LIBS})

@@ -53,19 +53,41 @@ jobs:
       fail-fast: false
       matrix:
         profile:
-          - {name: static, type: STATIC, stealth: 'OFF', plt: AUTO}
-          - {name: shared, type: SHARED, stealth: 'OFF', plt: AUTO}
-          - {name: stealth-embed, type: STATIC, stealth: 'ON', plt: AUTO}
-          - {name: ihook-only, type: STATIC, stealth: 'OFF', plt: 'OFF'}
+          - {name: static, arch: x86_64, flags: '', type: STATIC, stealth: 'OFF', plt: AUTO, lto: 'OFF', tidy: 'ON'}
+          - {name: shared, arch: x86_64, flags: '', type: SHARED, stealth: 'OFF', plt: AUTO, lto: 'OFF', tidy: 'OFF'}
+          - {name: stealth-embed, arch: x86_64, flags: '', type: STATIC, stealth: 'ON', plt: AUTO, lto: 'OFF', tidy: 'OFF'}
+          - {name: ihook-only, arch: x86_64, flags: '', type: STATIC, stealth: 'OFF', plt: 'OFF', lto: 'OFF', tidy: 'OFF'}
+          - {name: lto, arch: x86_64, flags: '', type: STATIC, stealth: 'OFF', plt: AUTO, lto: 'ON', tidy: 'OFF'}
+          - {name: i386-static, arch: i386, flags: '-m32', type: STATIC, stealth: 'OFF', plt: AUTO, lto: 'OFF', tidy: 'ON'}
+          - {name: i386-shared, arch: i386, flags: '-m32', type: SHARED, stealth: 'OFF', plt: AUTO, lto: 'OFF', tidy: 'OFF'}
+          - {name: i386-stealth-embed, arch: i386, flags: '-m32', type: STATIC, stealth: 'ON', plt: AUTO, lto: 'OFF', tidy: 'OFF'}
+          - {name: i386-lto, arch: i386, flags: '-m32', type: STATIC, stealth: 'OFF', plt: AUTO, lto: 'ON', tidy: 'OFF'}
     env:
+      HOST_ARCH: ${{ matrix.profile.arch }}
+      ARCH_FLAGS: ${{ matrix.profile.flags }}
       LIBRARY_TYPE: ${{ matrix.profile.type }}
       STEALTH_EMBED: ${{ matrix.profile.stealth }}
       WITH_PLT: ${{ matrix.profile.plt }}
+      WITH_LTO: ${{ matrix.profile.lto }}
+      RUN_TIDY: ${{ matrix.profile.tidy }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           submodules: recursive
+
+      - name: Install multilib runtime and clang-tidy
+        if: matrix.profile.arch == 'i386' || matrix.profile.tidy == 'ON'
+        run: |
+          sudo apt-get update
+          pkgs=()
+          if [ "$HOST_ARCH" = i386 ]; then
+            pkgs+=(g++-multilib)
+          fi
+          if [ "$RUN_TIDY" = ON ]; then
+            pkgs+=(clang-tidy)
+          fi
+          sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
 
       - name: Install CMake
         run: |
@@ -77,10 +99,13 @@ jobs:
           cmake -S tests -B out/tests -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="$ARCH_FLAGS" \
+            -DCMAKE_CXX_FLAGS="$ARCH_FLAGS" \
             -DCMAKE_BUILD_TYPE=Release \
             -DYUKICONNECTOR_LIBRARY_TYPE="$LIBRARY_TYPE" \
             -DYUKICONNECTOR_WITH_PLT="$WITH_PLT" \
-            -DYUKICONNECTOR_STEALTH_EMBED="$STEALTH_EMBED"
+            -DYUKICONNECTOR_STEALTH_EMBED="$STEALTH_EMBED" \
+            -DYUKICONNECTOR_LTO="$WITH_LTO"
           cmake --build out/tests --parallel 4
           ctest --test-dir out/tests --output-on-failure
 
@@ -89,12 +114,21 @@ jobs:
           cmake -S . -B out/sdk -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="$ARCH_FLAGS" \
+            -DCMAKE_CXX_FLAGS="$ARCH_FLAGS" \
             -DCMAKE_BUILD_TYPE=Release \
             -DYUKICONNECTOR_LIBRARY_TYPE="$LIBRARY_TYPE" \
             -DYUKICONNECTOR_WITH_PLT="$WITH_PLT" \
-            -DYUKICONNECTOR_STEALTH_EMBED="$STEALTH_EMBED"
+            -DYUKICONNECTOR_STEALTH_EMBED="$STEALTH_EMBED" \
+            -DYUKICONNECTOR_LTO="$WITH_LTO"
           cmake --build out/sdk --parallel 4
           cmake --install out/sdk --prefix "$PWD/out/install"
+
+          if [ "$RUN_TIDY" = ON ]; then
+            clang-tidy --version
+            git ls-files -z -- ':(glob)src/**/*.cpp' |
+              xargs -0 -r -n 1 -P 4 clang-tidy -p out/sdk
+          fi
 
           for form in package sources; do
             extra=()
@@ -103,6 +137,7 @@ jobs:
                 -DYUKICONNECTOR_LIBRARY_TYPE="$LIBRARY_TYPE"
                 -DYUKICONNECTOR_WITH_PLT="$WITH_PLT"
                 -DYUKICONNECTOR_STEALTH_EMBED="$STEALTH_EMBED"
+                -DYUKICONNECTOR_LTO="$WITH_LTO"
               )
             else
               extra=(-DCMAKE_PREFIX_PATH="$PWD/out/install")
@@ -111,6 +146,8 @@ jobs:
               cmake -S tests/consumer -B "out/consumer-$form-$language" -G Ninja \
                 -DCMAKE_C_COMPILER=clang \
                 -DCMAKE_CXX_COMPILER=clang++ \
+                -DCMAKE_C_FLAGS="$ARCH_FLAGS" \
+                -DCMAKE_CXX_FLAGS="$ARCH_FLAGS" \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DYUKICONNECTOR_RUNTIME_FORM="$form" \
                 -DYUKICONNECTOR_CONSUMER_LANGUAGE="$language" \
@@ -140,10 +177,13 @@ jobs:
           - {abi: armeabi-v7a, variant: shared-libcxx-static, api: 23, type: SHARED, stl: c++_static, linker: 'OFF', plt: AUTO, stealth: 'OFF', bootstrap: 'OFF'}
           - {abi: armeabi-v7a, variant: shared-libcxx-shared, api: 23, type: SHARED, stl: c++_shared, linker: 'OFF', plt: AUTO, stealth: 'OFF', bootstrap: 'OFF'}
           - {abi: x86_64, variant: static, api: 26, type: STATIC, stl: c++_static, linker: AUTO, plt: AUTO, stealth: 'OFF', bootstrap: 'ON'}
-          - {abi: x86_64, variant: linker-only, api: 26, type: STATIC, stl: c++_static, linker: AUTO, plt: 'OFF', stealth: 'OFF', bootstrap: 'OFF'}
+          - {abi: x86_64, variant: stealth-embed, api: 26, type: STATIC, stl: c++_static, linker: AUTO, plt: AUTO, stealth: 'ON', bootstrap: 'OFF'}
+          - {abi: x86_64, variant: linker-ihook, api: 26, type: STATIC, stl: c++_static, linker: AUTO, plt: 'OFF', stealth: 'OFF', bootstrap: 'OFF'}
+          - {abi: x86_64, variant: api23-no-linker, api: 23, type: STATIC, stl: c++_static, linker: AUTO, plt: AUTO, stealth: 'OFF', bootstrap: 'OFF'}
           - {abi: x86_64, variant: shared-libcxx-static, api: 23, type: SHARED, stl: c++_static, linker: 'OFF', plt: AUTO, stealth: 'OFF', bootstrap: 'OFF'}
           - {abi: x86_64, variant: shared-libcxx-shared, api: 23, type: SHARED, stl: c++_shared, linker: 'OFF', plt: AUTO, stealth: 'OFF', bootstrap: 'OFF'}
           - {abi: x86, variant: static, api: 23, type: STATIC, stl: c++_static, linker: AUTO, plt: AUTO, stealth: 'OFF', bootstrap: 'OFF'}
+          - {abi: x86, variant: stealth-embed, api: 23, type: STATIC, stl: c++_static, linker: AUTO, plt: AUTO, stealth: 'ON', bootstrap: 'OFF'}
           - {abi: x86, variant: shared-libcxx-static, api: 23, type: SHARED, stl: c++_static, linker: 'OFF', plt: AUTO, stealth: 'OFF', bootstrap: 'OFF'}
           - {abi: x86, variant: shared-libcxx-shared, api: 23, type: SHARED, stl: c++_shared, linker: 'OFF', plt: AUTO, stealth: 'OFF', bootstrap: 'OFF'}
           - {abi: riscv64, variant: static, api: 37, type: STATIC, stl: c++_static, linker: AUTO, plt: AUTO, stealth: 'OFF', bootstrap: 'ON'}
@@ -192,7 +232,7 @@ jobs:
           cmake --install build --prefix "$PWD/package"
 
       - name: Run clang-tidy
-        if: matrix.variant == 'static' && (matrix.abi == 'arm64-v8a' || matrix.abi == 'armeabi-v7a')
+        if: matrix.variant == 'static' && (matrix.abi == 'arm64-v8a' || matrix.abi == 'armeabi-v7a' || matrix.abi == 'x86_64' || matrix.abi == 'x86')
         run: |
           clang-tidy --version
           git ls-files -z -- ':(glob)src/**/*.cpp' |

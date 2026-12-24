@@ -1134,6 +1134,19 @@ static int run_c_host_checks(void) {
                                            &ih, &err) == YUKICONNECTOR_C_INVALID_ARGUMENT &&
             err.source == YUKICONNECTOR_C_SOURCE_CONNECTOR);
 
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+    C_CHECK(yukiconnector_c_register_unwind_provider(NULL, &err) == YUKICONNECTOR_C_NULL_POINTER &&
+            err.source == YUKICONNECTOR_C_SOURCE_IHOOK && err.raw_code == YUKIIHOOK_C_NULL_POINTER);
+    yukiihook_c_unwind_provider bad_unw;
+    memset(&bad_unw, 0, sizeof(bad_unw));
+    bad_unw.struct_size = sizeof(bad_unw);
+    bad_unw.version = YUKIIHOOK_C_UNWIND_PROVIDER_VERSION;
+    C_CHECK(yukiconnector_c_register_unwind_provider(&bad_unw, &err) ==
+                YUKICONNECTOR_C_INVALID_ARGUMENT &&
+            err.source == YUKICONNECTOR_C_SOURCE_IHOOK &&
+            err.raw_code == YUKIIHOOK_C_INVALID_ARGUMENT);
+#endif
+
     yukiihook_c_symbol_hook* sh = (yukiihook_c_symbol_hook*)(uintptr_t)0x5678U;
     if (yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_SYMBOL_HOOK)) {
       C_CHECK(yukiconnector_c_symbol_install(NULL, "strlen", (void*)(uintptr_t)&bus_subscribe, NULL,
@@ -1218,7 +1231,12 @@ static int run_c_host_checks(void) {
       yukiconnector_c_error_info merr;
       yukiconnector_c_error_info_init(&merr);
       C_CHECK(yukiconnector_c_create(&mcfg, &mrt, &merr) == YUKICONNECTOR_C_OK && mrt != NULL);
-      C_CHECK(yukiihook_c_set_record_capacity(16U) == YUKIIHOOK_C_SUCCESS);
+      const int has_recorder = yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_FLIGHT_RECORDER);
+      if (has_recorder) {
+        C_CHECK(yukiihook_c_set_record_capacity(16U) == YUKIIHOOK_C_SUCCESS);
+      } else {
+        C_CHECK(yukiihook_c_set_record_capacity(16U) == YUKIIHOOK_C_FEATURE_DISABLED);
+      }
       void* bad_orig = NULL;
       yukiihook_c_hook* bad_hook = NULL;
       C_CHECK(yukiconnector_c_inline_install(NULL, (void*)(uintptr_t)&bus_subscribe, NULL,
@@ -1226,22 +1244,32 @@ static int run_c_host_checks(void) {
                                              &merr) == YUKICONNECTOR_C_NULL_POINTER);
       yukiihook_c_flight_record recs[4];
       size_t before_n = 0U;
-      C_CHECK(yukiihook_c_get_records(recs, 4U, &before_n) == YUKIIHOOK_C_SUCCESS &&
-              before_n >= 1U);
+      if (has_recorder) {
+        C_CHECK(yukiihook_c_get_records(recs, 4U, &before_n) == YUKIIHOOK_C_SUCCESS &&
+                before_n >= 1U);
+      }
       C_CHECK(yukiconnector_c_detach_linker(mrt, &merr) == YUKICONNECTOR_C_OK);
-      size_t after_detach_n = 0U;
-      C_CHECK(yukiihook_c_get_records(recs, 4U, &after_detach_n) == YUKIIHOOK_C_SUCCESS &&
-              after_detach_n >= before_n);
+      if (has_recorder) {
+        size_t after_detach_n = 0U;
+        C_CHECK(yukiihook_c_get_records(recs, 4U, &after_detach_n) == YUKIIHOOK_C_SUCCESS &&
+                after_detach_n >= before_n);
+      }
       C_CHECK(yukiconnector_c_destroy(mrt, &merr) == YUKICONNECTOR_C_OK);
-      size_t after_destroy_n = 0U;
-      C_CHECK(yukiihook_c_get_records(recs, 4U, &after_destroy_n) == YUKIIHOOK_C_SUCCESS &&
-              after_destroy_n >= before_n);
+      if (has_recorder) {
+        size_t after_destroy_n = 0U;
+        C_CHECK(yukiihook_c_get_records(recs, 4U, &after_destroy_n) == YUKIIHOOK_C_SUCCESS &&
+                after_destroy_n >= before_n);
+      }
       yukiihook_c_linker_monitor_info minfo;
       memset(&minfo, 0, sizeof(minfo));
       minfo.struct_size = sizeof(minfo);
-      C_CHECK(yukiihook_c_get_linker_monitor_info(&minfo) == YUKIIHOOK_C_SUCCESS &&
-              minfo.native_hooks_mask == 0U &&
-              minfo.mode != YUKIIHOOK_C_LINKER_MONITOR_NATIVE_ACTIVE);
+      if (yukiihook_c_has_feature(YUKIIHOOK_C_FEATURE_SYMBOL_HOOK)) {
+        C_CHECK(yukiihook_c_get_linker_monitor_info(&minfo) == YUKIIHOOK_C_SUCCESS &&
+                minfo.native_hooks_mask == 0U &&
+                minfo.mode != YUKIIHOOK_C_LINKER_MONITOR_NATIVE_ACTIVE);
+      } else {
+        C_CHECK(yukiihook_c_get_linker_monitor_info(&minfo) == YUKIIHOOK_C_FEATURE_DISABLED);
+      }
       yukiihook_c_clear_records();
       C_CHECK(yukiconnector_c_inline_drain_and_check_idle(1) == 1);
     }

@@ -10,7 +10,8 @@ function(check_options dir profile resolver xz expected_resolver expected_xz)
       -G "${host_generator}" "-DCMAKE_MAKE_PROGRAM=${host_make}"
       "-DCMAKE_C_COMPILER=${host_cc}" "-DCMAKE_CXX_COMPILER=${host_cxx}"
       "-DYUKICONNECTOR_IHOOK_SOURCE_DIR=${ihook_source}"
-      -DCMAKE_CXX_FLAGS=-fexceptions
+      "-DCMAKE_C_FLAGS=${host_c_flags}"
+      "-DCMAKE_CXX_FLAGS=${host_cxx_flags} -fexceptions"
       -DYUKICONNECTOR_WITH_PLT=OFF "-DYUKICONNECTOR_IHOOK_PROFILE=${profile}"
       "-DYUKICONNECTOR_IHOOK_SYMBOL_RESOLVER=${resolver}"
       "-DYUKICONNECTOR_IHOOK_DEBUGDATA_XZ=${xz}" ${ARGN}
@@ -102,10 +103,26 @@ target_include_directories(yukiihook INTERFACE "$<BUILD_INTERFACE:${CMAKE_CURREN
 execute_process(
   COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_LIST_DIR}/.."
     -B "${CMAKE_CURRENT_BINARY_DIR}/ihook-options/reuse"
+    "-DCMAKE_C_FLAGS=${host_c_flags}"
+    "-DCMAKE_CXX_FLAGS=${host_cxx_flags}"
     "-DYUKICONNECTOR_IHOOK_SOURCE_DIR=${legacy}"
     -DYUKICONNECTOR_IHOOK_SYMBOL_RESOLVER=AUTO -DYUKICONNECTOR_IHOOK_DEBUGDATA_XZ=AUTO
   RESULT_VARIABLE status ERROR_VARIABLE diagnostic)
 if(status EQUAL 0 OR NOT diagnostic MATCHES "yukiihook_c_enumerate_image_symbols")
   message(FATAL_ERROR "Expected an image enumeration configuration error, got: ${diagnostic}")
+endif()
+if(target_is_x86)
+  file(WRITE "${legacy}/include/yukiihook.h" "int yukiihook_c_enumerate_image_symbols(void);\n")
+  execute_process(
+    COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_LIST_DIR}/.."
+      -B "${CMAKE_CURRENT_BINARY_DIR}/ihook-options/reuse"
+      "-DCMAKE_C_FLAGS=${host_c_flags}"
+      "-DCMAKE_CXX_FLAGS=${host_cxx_flags}"
+      "-DYUKICONNECTOR_IHOOK_SOURCE_DIR=${legacy}"
+      -DYUKICONNECTOR_IHOOK_SYMBOL_RESOLVER=AUTO -DYUKICONNECTOR_IHOOK_DEBUGDATA_XZ=AUTO
+    RESULT_VARIABLE status ERROR_VARIABLE diagnostic)
+  if(status EQUAL 0 OR NOT diagnostic MATCHES "yukiihook_c_register_unwind_provider")
+    message(FATAL_ERROR "Expected an unwind provider configuration error on x86, got: ${diagnostic}")
+  endif()
 endif()
 check_options(reuse LITE AUTO AUTO 0 0)

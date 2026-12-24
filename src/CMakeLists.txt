@@ -48,6 +48,10 @@ if(CMAKE_ANDROID_NDK)
   target_compile_options(yukiconnector PRIVATE "-ffile-prefix-map=${CMAKE_ANDROID_NDK}=/ndk")
 endif()
 
+if(YUKICONNECTOR_FCF_PROTECTION_FLAG)
+  target_compile_options(yukiconnector PRIVATE ${YUKICONNECTOR_FCF_PROTECTION_FLAG})
+endif()
+
 if(YUKICONNECTOR_TARGET_IS_ARM64 AND YUKICONNECTOR_HAS_BRANCH_PROTECTION)
   target_compile_options(yukiconnector PRIVATE -mbranch-protection=standard)
 endif()
@@ -76,6 +80,7 @@ if(YUKICONNECTOR_STEALTH_EMBED)
 endif()
 
 if(YUKICONNECTOR_LTO)
+  _yukiconnector_select_clang_lto_archiver()
   set(_yc_src_lto_flag "-flto=full")
   if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     set(_yc_src_lto_flag "-flto")
@@ -139,6 +144,43 @@ else()
     -Wl,-Bsymbolic-functions
     "$<$<NOT:$<CONFIG:Debug>>:-Wl,--gc-sections>"
     "$<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>,$<BOOL:${YUKICONNECTOR_HAS_ICF_SAFE}>>:-Wl,--icf=safe>")
+  if(_YUKICONNECTOR_RESOLVED_CET_DIR)
+    target_link_options(yukiconnector PRIVATE "-B${_YUKICONNECTOR_RESOLVED_CET_DIR}/")
+    target_link_libraries(yukiconnector PRIVATE "${_YUKICONNECTOR_RESOLVED_CET_DIR}/libunwind.a")
+    if(_yukiconnector_abi STREQUAL "x86")
+      target_link_libraries(yukiconnector PRIVATE
+        "${_YUKICONNECTOR_RESOLVED_CET_DIR}/libclang_rt.builtins-i686-android.a")
+    endif()
+    set_property(TARGET yukiconnector APPEND PROPERTY LINK_DEPENDS
+      "${_YUKICONNECTOR_RESOLVED_CET_DIR}/crtbegin_so.o"
+      "${_YUKICONNECTOR_RESOLVED_CET_DIR}/crtend_so.o"
+      "${_YUKICONNECTOR_RESOLVED_CET_DIR}/yukiihook-cet-runtime.json"
+      "${PROJECT_SOURCE_DIR}/cmake/CheckCetProperty.cmake")
+    add_custom_command(TARGET yukiconnector POST_BUILD
+      COMMAND "${CMAKE_COMMAND}" "-DREADELF=${CMAKE_READELF}"
+        "-DFILE=$<TARGET_FILE:yukiconnector>" "-DABI=${_yukiconnector_abi}"
+        -P "${PROJECT_SOURCE_DIR}/cmake/CheckCetProperty.cmake"
+      VERBATIM)
+    set(_yc_cet_package "${CMAKE_CURRENT_BINARY_DIR}/cet-package")
+    configure_file("${_YUKICONNECTOR_RESOLVED_CET_DIR}/yukiihook-cet-runtime.json"
+      "${_yc_cet_package}/yukiihook-cet-runtime.json" COPYONLY)
+    install(FILES "${_yc_cet_package}/yukiihook-cet-runtime.json"
+      DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/YukiConnector/runtime/${_yukiconnector_abi}"
+      COMPONENT production)
+    set(_yc_cet_licenses LICENSE-libunwind.txt)
+    if(_yukiconnector_abi STREQUAL "x86")
+      list(APPEND _yc_cet_licenses LICENSE-compiler-rt.txt)
+    endif()
+    foreach(_yc_cet_license IN LISTS _yc_cet_licenses)
+      configure_file("${_YUKICONNECTOR_RESOLVED_CET_DIR}/${_yc_cet_license}"
+        "${_yc_cet_package}/${_yc_cet_license}" COPYONLY)
+      install(FILES "${_yc_cet_package}/${_yc_cet_license}"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/YukiConnector" COMPONENT production)
+    endforeach()
+    unset(_yc_cet_license)
+    unset(_yc_cet_licenses)
+    unset(_yc_cet_package)
+  endif()
 endif()
 
 target_link_libraries(yukiconnector PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
@@ -163,8 +205,80 @@ else()
   set(_yc_install_libdir "${CMAKE_INSTALL_LIBDIR}")
   set(_yc_install_cmakedir "${CMAKE_INSTALL_LIBDIR}/cmake/YukiConnector")
   set(_yc_export_cmakedir "${_yc_install_cmakedir}")
+  function(_yukiconnector_detect_install_host_arch out_ptr out_proc)
+    include(CheckSourceCompiles)
+    include(CMakePushCheckState)
+    _yukiconnector_directory_probe_options(_yc_arch_opts)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_QUIET TRUE)
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    get_property(_yc_multi GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if(_yc_multi)
+      list(GET CMAKE_CONFIGURATION_TYPES 0 _yc_cfg)
+    else()
+      set(_yc_cfg "${CMAKE_BUILD_TYPE}")
+    endif()
+    set(CMAKE_TRY_COMPILE_CONFIGURATION "${_yc_cfg}")
+    list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES CMAKE_CONFIGURATION_TYPES)
+    if(_yc_arch_opts)
+      string(SHA256 _yc_arch_key "${_yc_arch_opts}")
+      string(SUBSTRING "${_yc_arch_key}" 0 16 _yc_arch_key)
+      set(_yc_arch_tgt "_yukiconnector_host_arch_${_yc_arch_key}")
+      if(NOT TARGET ${_yc_arch_tgt})
+        add_library(${_yc_arch_tgt} INTERFACE IMPORTED)
+      endif()
+      set_property(TARGET ${_yc_arch_tgt} PROPERTY INTERFACE_COMPILE_OPTIONS "${_yc_arch_opts}")
+      set(CMAKE_REQUIRED_LIBRARIES ${_yc_arch_tgt})
+    endif()
+    set(_yc_lang CXX)
+    if(NOT CMAKE_CXX_COMPILER_LOADED AND CMAKE_C_COMPILER_LOADED)
+      set(_yc_lang C)
+    endif()
+    set(_yc_ptr "${CMAKE_SIZEOF_VOID_P}")
+    foreach(_cand_ptr IN ITEMS 8 4)
+      unset(_yc_probe_ptr CACHE)
+      check_source_compiles(${_yc_lang}
+        "typedef char yc_ptr_check[sizeof(void*) == ${_cand_ptr} ? 1 : -1];" _yc_probe_ptr)
+      if(_yc_probe_ptr)
+        set(_yc_ptr "${_cand_ptr}")
+        unset(_yc_probe_ptr CACHE)
+        break()
+      endif()
+      unset(_yc_probe_ptr CACHE)
+    endforeach()
+    set(_yc_proc "${CMAKE_SYSTEM_PROCESSOR}")
+    foreach(_pair IN ITEMS
+        "defined(__x86_64__) && defined(__ILP32__):x32"
+        "defined(__x86_64__):x86_64"
+        "defined(__i386__):i386"
+        "defined(__aarch64__):aarch64"
+        "defined(__arm__):arm"
+        "defined(__riscv):riscv64")
+      string(REPLACE ":" ";" _parts "${_pair}")
+      list(GET _parts 0 _cond)
+      list(GET _parts 1 _name)
+      unset(_yc_probe_cpu CACHE)
+      check_source_compiles(${_yc_lang} "
+        #if !(${_cond})
+        #error wrong cpu
+        #endif
+        int yc_cpu_check(void);" _yc_probe_cpu)
+      if(_yc_probe_cpu)
+        set(_yc_proc "${_name}")
+        unset(_yc_probe_cpu CACHE)
+        break()
+      endif()
+      unset(_yc_probe_cpu CACHE)
+    endforeach()
+    cmake_pop_check_state()
+    set(${out_ptr} "${_yc_ptr}" PARENT_SCOPE)
+    set(${out_proc} "${_yc_proc}" PARENT_SCOPE)
+  endfunction()
+  _yukiconnector_detect_install_host_arch(_yc_host_ptr _yc_host_proc)
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/host-arch.txt"
-    "${CMAKE_SIZEOF_VOID_P}\n${CMAKE_SYSTEM_PROCESSOR}\n")
+    "${_yc_host_ptr}\n${_yc_host_proc}\n")
+  unset(_yc_host_ptr)
+  unset(_yc_host_proc)
   install(FILES "${CMAKE_CURRENT_BINARY_DIR}/host-arch.txt"
     DESTINATION "${_yc_export_cmakedir}" COMPONENT production)
 endif()

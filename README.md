@@ -7,11 +7,10 @@ the underlying libraries.
 
 | Platform / ABI | `YukiLinker` | `YukiPLT` | `YukiIhook` | Minimum API |
 | --- | --- | --- | --- | --- |
-| Android `arm64-v8a`, `armeabi-v7a` | Optional (`AUTO` = `ON`, API 26+) | Optional (`AUTO` = `ON`) | Optional (`AUTO` = `ON`) | 23 (26 with `YukiLinker`) |
-| Android `x86_64` | Optional (`AUTO` = `ON`, API 26+) | Optional (`AUTO` = `ON`) | Unsupported (`OFF`) | 23 (26 with `YukiLinker`) |
-| Android `x86` | Unsupported (`OFF`) | Optional (`AUTO` = `ON`) | Unsupported (`OFF`) | 23 |
+| Android `arm64-v8a`, `armeabi-v7a`, `x86_64` | Optional (`AUTO` = `ON`, API 26+) | Optional (`AUTO` = `ON`) | Optional (`AUTO` = `ON`) | 23 (26 with `YukiLinker`) |
+| Android `x86` | Unsupported (`OFF`) | Optional (`AUTO` = `ON`) | Optional (`AUTO` = `ON`) | 23 |
 | Android `riscv64` | Optional (`AUTO` = `ON`, API 37+) | Optional (`AUTO` = `ON`) | Unsupported (`OFF`) | 37 |
-| Linux Host | Unsupported (`OFF`) | Optional (`AUTO` = `ON`) | Optional (`AUTO` = `ON`) | — |
+| Linux Host (`x86_64`, `i386`, `arm64`, `arm`) | Unsupported (`OFF`) | Optional (`AUTO` = `ON`) | Optional (`AUTO` = `ON`) | — |
 
 Each component can be trimmed at configure time with `YUKICONNECTOR_WITH_LINKER`,
 `YUKICONNECTOR_WITH_PLT`, and `YUKICONNECTOR_WITH_IHOOK` (`AUTO`, `ON`, or `OFF`).

@@ -29,6 +29,9 @@
 #endif
 #if YUKICONNECTOR_HAS_IHOOK
 #include "yukiihook.hpp"
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+#include <unwind.h>
+#endif
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -149,6 +152,15 @@ struct Result {
 
 namespace detail {
 
+template <typename T>
+using IsFnPtr =
+    std::bool_constant<std::is_pointer_v<T> && std::is_function_v<std::remove_pointer_t<T>>>;
+
+template <typename A, typename B>
+inline constexpr bool kSameFnSignatureIgnoreNoexceptV =
+    std::conjunction_v<IsFnPtr<A>, IsFnPtr<B>,
+                       std::disjunction<std::is_convertible<A, B>, std::is_convertible<B, A>>>;
+
 template <typename Fn>
 [[nodiscard]] void* fn_to_void(Fn fn) noexcept {
   return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(fn));
@@ -193,8 +205,8 @@ template <typename Op>
 }
 
 template <typename TargetFn, typename ReplFn, typename SlotFn,
-          std::enable_if_t<yukiihook::detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, ReplFn> &&
-                               yukiihook::detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, SlotFn>,
+          std::enable_if_t<detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, ReplFn> &&
+                               detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, SlotFn>,
                            int> = 0>
 [[nodiscard]] inline Result<yukiihook::Hook> inline_install(
     TargetFn target, ReplFn replacement, yukiihook::OriginalSlot<SlotFn>* original_slot,
@@ -238,9 +250,8 @@ template <typename TargetFn, typename ReplFn, typename SlotFn,
   return out;
 }
 
-template <
-    typename TargetFn, typename ReplFn,
-    std::enable_if_t<yukiihook::detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, ReplFn>, int> = 0>
+template <typename TargetFn, typename ReplFn,
+          std::enable_if_t<detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, ReplFn>, int> = 0>
 [[nodiscard]] inline Result<yukiihook::Hook> inline_install_closure(
     TargetFn target, ReplFn replacement, void* user_data = nullptr,
     const yukiihook::InstallOptions& options = {}) noexcept {
@@ -270,9 +281,8 @@ template <
   return out;
 }
 
-template <
-    typename TargetFn, typename ReplFn,
-    std::enable_if_t<yukiihook::detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, ReplFn>, int> = 0>
+template <typename TargetFn, typename ReplFn,
+          std::enable_if_t<detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, ReplFn>, int> = 0>
 [[nodiscard]] inline Result<yukiihook::ChainNode> inline_chain_add(
     TargetFn target, ReplFn replacement, void* user_data = nullptr,
     const yukiihook::InstallOptions& options = {}) noexcept {
@@ -281,8 +291,8 @@ template <
 }
 
 template <typename TargetFn, typename ReplFn, typename SlotFn,
-          std::enable_if_t<yukiihook::detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, ReplFn> &&
-                               yukiihook::detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, SlotFn>,
+          std::enable_if_t<detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, ReplFn> &&
+                               detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, SlotFn>,
                            int> = 0>
 [[nodiscard]] inline Result<yukiihook::ChainNode> inline_chain_add(
     TargetFn target, ReplFn replacement, yukiihook::OriginalSlot<SlotFn>* next_slot,
@@ -322,8 +332,8 @@ template <typename TargetFn, typename ReplFn, typename SlotFn,
 }
 
 template <typename TargetFn, typename ReplFn, typename SlotFn,
-          std::enable_if_t<yukiihook::detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, ReplFn> &&
-                               yukiihook::detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, SlotFn>,
+          std::enable_if_t<detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, ReplFn> &&
+                               detail::kSameFnSignatureIgnoreNoexceptV<TargetFn, SlotFn>,
                            int> = 0>
 [[nodiscard]] inline ErrorInfo inline_chain_hook(
     TargetFn target, ReplFn replacement, yukiihook::OriginalSlot<SlotFn>* next_slot,
@@ -441,9 +451,8 @@ template <typename Fn,
   return out;
 }
 
-template <
-    typename ReplFn, typename SlotFn,
-    std::enable_if_t<yukiihook::detail::kSameFnSignatureIgnoreNoexceptV<ReplFn, SlotFn>, int> = 0>
+template <typename ReplFn, typename SlotFn,
+          std::enable_if_t<detail::kSameFnSignatureIgnoreNoexceptV<ReplFn, SlotFn>, int> = 0>
 [[nodiscard]] inline Result<yukiihook::SymbolHook> symbol_install(
     const char* lib_name, const char* sym_name, ReplFn replacement,
     yukiihook::OriginalSlot<SlotFn>* original_slot,
@@ -541,9 +550,8 @@ template <typename Fn,
                           options);
 }
 
-template <
-    typename ReplFn, typename SlotFn,
-    std::enable_if_t<yukiihook::detail::kSameFnSignatureIgnoreNoexceptV<ReplFn, SlotFn>, int> = 0>
+template <typename ReplFn, typename SlotFn,
+          std::enable_if_t<detail::kSameFnSignatureIgnoreNoexceptV<ReplFn, SlotFn>, int> = 0>
 [[nodiscard]] inline Result<yukiihook::SymbolHook> symbol_chain_add(
     const char* lib_name, const char* sym_name, ReplFn replacement,
     yukiihook::OriginalSlot<SlotFn>* next_slot, void* hook_user_data = nullptr,
@@ -666,6 +674,30 @@ template <typename Fn,
       &ctx, &c_err);
   return ErrorInfo::from_c(c_err);
 }
+
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+// Register a system-loaded module's hidden static unwinder before publishing hooks through which
+// its C++ exceptions may propagate. A successful registration pins that image for the lifetime of
+// the SDK instance (no unregister operation is provided); private YukiLinker images return
+// Status::kNotFound.
+[[nodiscard]] inline ErrorInfo register_unwind_provider(
+    const yukiihook_c_unwind_provider& provider) noexcept {
+  yukiconnector_c_error_info c_err{};
+  yukiconnector_c_error_info_init(&c_err);
+  (void)yukiconnector_c_register_unwind_provider(&provider, &c_err);
+  return ErrorInfo::from_c(c_err);
+}
+
+[[nodiscard]] inline ErrorInfo register_unwind_provider() noexcept {
+  const yukiihook_c_unwind_provider provider{sizeof(yukiihook_c_unwind_provider),
+                                             YUKIIHOOK_C_UNWIND_PROVIDER_VERSION,
+                                             &_Unwind_GetIP,
+                                             &_Unwind_SetGR,
+                                             &_Unwind_SetIP,
+                                             &_Unwind_Resume};
+  return register_unwind_provider(provider);
+}
+#endif
 #endif  // YUKICONNECTOR_HAS_IHOOK
 
 #if YUKICONNECTOR_HAS_PLT
@@ -1147,6 +1179,23 @@ class Runtime {
     }
     return symbol_attach(std::forward<Args>(args)...);
   }
+
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  [[nodiscard]] ErrorInfo register_unwind_provider(
+      const yukiihook_c_unwind_provider& provider) const noexcept {
+    if (!active()) {
+      return {Status::kNotActive, ErrorSource::kConnector, YUKICONNECTOR_C_NOT_ACTIVE, 0, 0};
+    }
+    return ::yukiconnector::register_unwind_provider(provider);
+  }
+
+  [[nodiscard]] ErrorInfo register_unwind_provider() const noexcept {
+    if (!active()) {
+      return {Status::kNotActive, ErrorSource::kConnector, YUKICONNECTOR_C_NOT_ACTIVE, 0, 0};
+    }
+    return ::yukiconnector::register_unwind_provider();
+  }
+#endif
 #endif
 
  private:
@@ -1409,9 +1458,8 @@ class PltChain {
     return out;
   }
 
-  template <
-      typename ReplFn, typename SlotFn,
-      std::enable_if_t<yukiihook::detail::kSameFnSignatureIgnoreNoexceptV<ReplFn, SlotFn>, int> = 0>
+  template <typename ReplFn, typename SlotFn,
+            std::enable_if_t<detail::kSameFnSignatureIgnoreNoexceptV<ReplFn, SlotFn>, int> = 0>
   [[nodiscard]] Result<yukiihook_c_chain_node*> add(ReplFn replacement,
                                                     yukiihook::OriginalSlot<SlotFn>* next_slot,
                                                     void* user_data = nullptr,

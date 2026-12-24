@@ -93,6 +93,9 @@ if(NOT "${YUKICONNECTOR_SYSTEM_PHDR_ITERATOR}" STREQUAL "" AND
     "YUKICONNECTOR_SYSTEM_PHDR_ITERATOR must be a valid C identifier (got '${YUKICONNECTOR_SYSTEM_PHDR_ITERATOR}')")
 endif()
 
+set(YUKICONNECTOR_CET_RUNTIME_DIR "" CACHE PATH
+  "Optional prepared Intel Android CET runtime overlay for SHARED builds")
+
 if(ANDROID)
   set(_yukiconnector_abi "${ANDROID_ABI}")
   if(_yukiconnector_abi STREQUAL "" AND DEFINED CMAKE_ANDROID_ARCH_ABI)
@@ -153,4 +156,11 @@ endif()
 
 include(cmake/YukiConnectorDeps.cmake)
 include(cmake/YukiConnectorSources.cmake)
+if(YUKICONNECTOR_FCF_PROTECTION_FLAG AND TARGET yukiplt)
+  get_target_property(_yc_plt_imported yukiplt IMPORTED)
+  if(NOT _yc_plt_imported)
+    target_compile_options(yukiplt PRIVATE ${YUKICONNECTOR_FCF_PROTECTION_FLAG})
+  endif()
+  unset(_yc_plt_imported)
+endif()
 add_subdirectory(src)

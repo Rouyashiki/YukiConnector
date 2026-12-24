@@ -29,7 +29,9 @@
 #endif
 
 #if !defined(YUKICONNECTOR_HAS_IHOOK)
-#if !defined(__ANDROID__) || defined(__aarch64__) || defined(__arm__)
+#if (!defined(__ANDROID__) && (!defined(__x86_64__) || !defined(__ILP32__))) ||                 \
+    defined(__aarch64__) || defined(__arm__) || (defined(__x86_64__) && !defined(__ILP32__)) || \
+    defined(__i386__)
 #define YUKICONNECTOR_HAS_IHOOK 1
 #else
 #define YUKICONNECTOR_HAS_IHOOK 0
@@ -692,6 +694,18 @@ YUKICONNECTOR_API int32_t yukiconnector_c_resolve_image_symbol(
 YUKICONNECTOR_API int32_t yukiconnector_c_enumerate_image_symbols(
     const yukiihook_c_image_view* view, uint32_t resolve_flags, yukiihook_c_symbol_visit_fn visitor,
     void* user_data, yukiconnector_c_error_info* out_err) YUKICONNECTOR_C_NOEXCEPT;
+
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+/* Optional Intel exception-unwinder registration for a system-loaded module (main executable,
+ * system dlopen DSO, or the SDK's own image) linking a hidden static unwinder. Register before
+ * publishing hooks through which that module's C++ exceptions may propagate; a successful
+ * registration pins the unwinder image for the lifetime of the SDK instance (no unregister
+ * operation is provided). Private YukiLinker modules are outside the system loader table and
+ * return YUKICONNECTOR_C_NOT_FOUND. */
+YUKICONNECTOR_API int32_t yukiconnector_c_register_unwind_provider(
+    const yukiihook_c_unwind_provider* provider,
+    yukiconnector_c_error_info* out_err) YUKICONNECTOR_C_NOEXCEPT;
+#endif
 #endif  // YUKICONNECTOR_HAS_IHOOK
 
 // NOLINTEND(modernize-use-using, modernize-redundant-void-arg)

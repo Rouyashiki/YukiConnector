@@ -34,6 +34,7 @@ All supported Android ABIs can install into the same prefix. Exported targets,
 | `YUKICONNECTOR_ENABLE_RAW_ATFORK` | `ON` (`OFF` when `STEALTH_EMBED=ON`) | Allow `pthread_atfork` registration in native fork mode |
 | `YUKICONNECTOR_ENABLE_PLT_RULES` | `ON` | Compile the managed `YukiPLT` rule driver (`OFF` omits `rule_driver_*` state for standalone stealth/unwind hosts) |
 | `YUKICONNECTOR_SYSTEM_PHDR_ITERATOR` | `""` | Custom `dl_iterate_phdr`-compatible C identifier propagated to `YukiConnector`, `YukiPLT`, and `YukiIhook` |
+| `YUKICONNECTOR_CET_RUNTIME_DIR` | `""` | Optional prepared Intel Android CET runtime overlay directory for `x86_64`/`x86` `SHARED` builds (propagated to `YukiIhook`, `YukiPLT`, and `libyukiconnector.so`) |
 | `YUKICONNECTOR_WERROR` | `${PROJECT_IS_TOP_LEVEL}` | Treat compiler warnings as errors |
 
 The bundled YukiPLT SDK compiles all its implementation files with
@@ -55,11 +56,20 @@ To restore profile defaults after upgrading, select `AUTO` and pass
 each setting you want to reset. Other explicit settings remain in effect.
 
 Every YukiIhook source tree or installed package must declare
-`yukiihook_c_enumerate_image_symbols`, including with both options at `AUTO`.
+`yukiihook_c_enumerate_image_symbols` (and `yukiihook_c_register_unwind_provider`
+on `x86_64` / `i386`), including with both options at `AUTO`.
 Configuration checks the selected header because older packages share the
 same version number. Use a matching header and library from the pinned
 submodule or a newer compatible SDK. Explicit Connector overrides also
 require support for parent options.
+
+On Android `x86_64` (API 26+) with `YukiLinker` enabled, `YukiConnector` binds
+its `ImageProvider` into `YukiIhook`, enabling private and system symbol hooks
+without relying on native Bionic linker hooks. When `YukiLinker` is disabled (for
+example on 32-bit Android `x86` or API 23–25 builds), standalone deferred Bionic
+`SymbolHook` monitoring follows `YukiIhook`'s Android API 31+ native linker
+baseline while immediate inline hooks, `PltClosureHook`, `PltChain`,
+`PltListenerHub`, and `HybridHook` remain available from API 23+.
 
 Component source discovery checks an existing CMake target first, then an
 explicit `YUKICONNECTOR_<COMPONENT>_SOURCE_DIR` cache path,
@@ -100,11 +110,16 @@ include(path/to/YukiConnector/cmake/YukiConnectorSources.cmake)
 target_sources(core PRIVATE ${YUKICONNECTOR_SOURCES})
 target_include_directories(core PRIVATE ${YUKICONNECTOR_INCLUDE_DIRS})
 target_compile_definitions(core PRIVATE ${YUKICONNECTOR_EMBED_DEFINITIONS})
+target_compile_options(core PRIVATE ${YUKICONNECTOR_EMBED_COMPILE_OPTIONS})
 ```
 
-Include this manifest in the directory that creates the target. It applies
-`-fno-exceptions` only to the YukiConnector source files. Host files keep their
-own compiler options.
+Include this manifest in the directory that creates the target (or call
+`yukiconnector_apply_embedded_source_options(core)`). It applies
+`-fno-exceptions` only to the YukiConnector source files while
+`YUKICONNECTOR_EMBED_COMPILE_OPTIONS` forwards target-wide control-flow
+protection flags (`-fcf-protection` on `x86_64`/`i386`,
+`-mbranch-protection=standard` on `arm64`). Host files keep their own C++
+exception and RTTI settings.
 
 Link `core` against the enabled component targets (`YukiLinker::runtime`,
 `YukiPLT::yukiplt`, `YukiIhook::yukiihook`), `Threads::Threads`, and

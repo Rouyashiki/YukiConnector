@@ -131,6 +131,25 @@ void test_ihook_convenience_forwarding() {
   const auto inact_sym =
       inactive_rt.hook_symbol("libc.so", "strlen", reinterpret_cast<void*>(uintptr_t{0x2000U}));
   TEST_CHECK(!inact_sym.ok() && inact_sym.error.status == yukiconnector::Status::kNotActive);
+#if YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86
+  const auto inact_unw = inactive_rt.register_unwind_provider();
+  TEST_CHECK(!inact_unw.ok() && inact_unw.status == yukiconnector::Status::kNotActive &&
+             inact_unw.source == yukiconnector::ErrorSource::kConnector);
+  yukiihook_c_unwind_provider bad_unw{};
+  bad_unw.struct_size = 4U;
+  const auto bad_unw_res = yukiconnector::register_unwind_provider(bad_unw);
+  TEST_CHECK(!bad_unw_res.ok() && bad_unw_res.status == yukiconnector::Status::kInvalidArgument &&
+             bad_unw_res.source == yukiconnector::ErrorSource::kIhook &&
+             bad_unw_res.raw_code == YUKIIHOOK_C_INVALID_ARGUMENT);
+  yukiconnector::Config unw_cfg{};
+  unw_cfg.flags = YUKICONNECTOR_C_NO_OWNED_LINKER;
+  yukiconnector::Runtime unw_rt;
+  TEST_CHECK(unw_rt.init(unw_cfg).ok());
+  const auto ok_unw = unw_rt.register_unwind_provider();
+  TEST_CHECK(ok_unw.ok() && ok_unw.source == yukiconnector::ErrorSource::kNone);
+  TEST_CHECK(yukiconnector::register_unwind_provider().ok());
+  TEST_CHECK(unw_rt.shutdown().ok());
+#endif
 
   const auto null_res =
       yukiconnector::inline_install(nullptr, reinterpret_cast<void*>(uintptr_t{0x2000U}));
@@ -622,6 +641,10 @@ void test_runtime_rules_and_slot_bridges() {
     ctx->cpu_context->regs.arm64.x[0] += 70ULL;
 #elif defined(__arm__)
     ctx->cpu_context->regs.arm32.r[0] += 70U;
+#elif defined(__x86_64__) && !defined(__ILP32__)
+    ctx->cpu_context->regs.x64.rax += 70ULL;
+#elif defined(__i386__)
+    ctx->cpu_context->regs.x86.eax += 70U;
 #endif
     errno = EACCES;
   };
@@ -667,6 +690,95 @@ void test_runtime_rules_and_slot_bridges() {
 #else
   TEST_CHECK(rt.shutdown().ok());
 #endif
+
+  {
+    struct ScopedIgnoreIhookThread {
+      ScopedIgnoreIhookThread() noexcept {
+#if YUKICONNECTOR_HAS_IHOOK
+        yukiihook_c_ignore_current_thread();
+#endif
+      }
+      ~ScopedIgnoreIhookThread() {
+#if YUKICONNECTOR_HAS_IHOOK
+        yukiihook_c_unignore_current_thread();
+#endif
+      }
+      ScopedIgnoreIhookThread(const ScopedIgnoreIhookThread&) = delete;
+      ScopedIgnoreIhookThread& operator=(const ScopedIgnoreIhookThread&) = delete;
+    };
+
+    for (auto& s : g_rule_originals) s = nullptr;
+    yukiconnector::RuleDriver refresh_drv;
+    TEST_CHECK(refresh_drv.init().ok());
+    const auto manual_rule = refresh_drv.view().add_function_rule(
+        img_sel, fn_sel, rule_hooked_strlen, g_rule_originals, 8U);
+    TEST_CHECK(manual_rule.ok() && manual_rule.value != 0ULL);
+
+    void* hm1 = nullptr;
+    {
+      ScopedIgnoreIhookThread quiet;
+      hm1 = open_fixture_dso("libyukiconnector_dlopen_target.so");
+    }
+    TEST_CHECK(hm1 != nullptr && refresh_drv.view().refresh().ok());
+    auto hm1_measure = reinterpret_cast<StrlenFn>(
+        reinterpret_cast<uintptr_t>(dlsym(hm1, "yukiconnector_dlopen_measure_str")));
+    TEST_CHECK(hm1_measure != nullptr && hm1_measure("hello") == 1005U);
+
+    {
+      ScopedIgnoreIhookThread quiet;
+      TEST_CHECK(dlclose(hm1) == 0);
+    }
+    TEST_CHECK(refresh_drv.view().refresh().ok());
+
+    void* hm2 = nullptr;
+    {
+      ScopedIgnoreIhookThread quiet;
+      hm2 = open_fixture_dso("libyukiconnector_dlopen_target.so");
+    }
+    TEST_CHECK(hm2 != nullptr && refresh_drv.view().refresh().ok());
+    auto hm2_measure = reinterpret_cast<StrlenFn>(
+        reinterpret_cast<uintptr_t>(dlsym(hm2, "yukiconnector_dlopen_measure_str")));
+    TEST_CHECK(hm2_measure != nullptr && hm2_measure("world") == 1005U);
+    TEST_CHECK(refresh_drv.view().remove_rule(manual_rule.value).ok() &&
+               hm2_measure("world") == 5U);
+
+    // Exercise same-bias different-path swap without an intermediate refresh or release_image.
+    yukiplt_c_image hm2_img{};
+    TEST_CHECK(yukiplt_c_image_from_soname("libyukiconnector_dlopen_target.so", &hm2_img).code ==
+               YUKIPLT_C_SUCCESS);
+    for (auto& s : g_rule_originals) s = nullptr;
+    yukiplt_c_image_selector bias_sel{};
+    bias_sel.struct_size = sizeof(bias_sel);
+    bias_sel.match = YUKIPLT_C_IMAGE_BIAS;
+    bias_sel.load_bias = hm2_img.load_bias;
+    const auto bias_rule = refresh_drv.view().add_function_rule(
+        bias_sel, fn_sel, rule_hooked_strlen, g_rule_originals, 8U);
+    TEST_CHECK(bias_rule.ok() && refresh_drv.view().refresh().ok() && hm2_measure("bias") == 1004U);
+
+    void* h_swap = nullptr;
+    {
+      ScopedIgnoreIhookThread quiet;
+      TEST_CHECK(dlclose(hm2) == 0);
+      h_swap = open_fixture_dso("libyukiconnector_dlopen_peer.so");
+    }
+    TEST_CHECK(h_swap != nullptr && refresh_drv.view().refresh().ok());
+    yukiplt_c_image swap_img{};
+    TEST_CHECK(yukiplt_c_image_from_soname("libyukiconnector_dlopen_peer.so", &swap_img).code ==
+               YUKIPLT_C_SUCCESS);
+    auto swap_measure = reinterpret_cast<StrlenFn>(
+        reinterpret_cast<uintptr_t>(dlsym(h_swap, "yukiconnector_dlopen_measure_str")));
+    TEST_CHECK(swap_measure != nullptr);
+    if (swap_img.load_bias == hm2_img.load_bias) {
+      TEST_CHECK(swap_measure("swap") == 1004U);
+    }
+
+    {
+      ScopedIgnoreIhookThread quiet;
+      TEST_CHECK(dlclose(h_swap) == 0);
+    }
+    TEST_CHECK(refresh_drv.view().refresh().ok() && refresh_drv.view().prune_history().ok());
+    TEST_CHECK(refresh_drv.shutdown().ok());
+  }
 
   {
     void* pinned_peer = manual_sync ? open_fixture_dso("libyukiconnector_dlopen_peer.so") : nullptr;

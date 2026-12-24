@@ -77,12 +77,12 @@ if(ANDROID)
     endif()
   endif()
 
-  if(_yukiconnector_abi MATCHES "^(arm64-v8a|armeabi-v7a)$")
+  if(_yukiconnector_abi MATCHES "^(arm64-v8a|armeabi-v7a|x86_64|x86)$")
     set(_yc_ihook_eligible ON)
   else()
     set(_yc_ihook_eligible OFF)
     set(_yc_ihook_reason
-      "YukiIhook on Android supports arm64-v8a and armeabi-v7a only (got ${_yukiconnector_abi})")
+      "YukiIhook on Android supports arm64-v8a, armeabi-v7a, x86_64, and x86 only (got ${_yukiconnector_abi})")
   endif()
 endif()
 
@@ -108,6 +108,149 @@ if(YUKICONNECTOR_LIBRARY_TYPE STREQUAL "SHARED" AND YUKICONNECTOR_ENABLE_LINKER)
     "duplicate state across libyukiconnector.so and consumers. Use YUKICONNECTOR_LIBRARY_TYPE=STATIC "
     "when YukiLinker is enabled, or set YUKICONNECTOR_WITH_LINKER=OFF for SHARED PLT/Ihook builds.")
 endif()
+
+set(_yc_cet_dir "")
+if(YUKICONNECTOR_CET_RUNTIME_DIR)
+  if(NOT ANDROID OR NOT _yukiconnector_abi MATCHES "^(x86_64|x86)$" OR
+     NOT YUKICONNECTOR_LIBRARY_TYPE STREQUAL "SHARED")
+    message(FATAL_ERROR "YUKICONNECTOR_CET_RUNTIME_DIR requires an Intel Android SHARED SDK")
+  endif()
+  set(_yc_cet_ndk_dir "${CMAKE_ANDROID_NDK}")
+  if(NOT _yc_cet_ndk_dir AND DEFINED ANDROID_NDK)
+    set(_yc_cet_ndk_dir "${ANDROID_NDK}")
+  endif()
+  get_filename_component(_yc_cet_dir "${YUKICONNECTOR_CET_RUNTIME_DIR}" ABSOLUTE
+    BASE_DIR "${CMAKE_BINARY_DIR}")
+  if(NOT EXISTS "${_yc_cet_dir}/yukiihook-cet-runtime.json" AND
+     NOT IS_ABSOLUTE "${YUKICONNECTOR_CET_RUNTIME_DIR}")
+    get_filename_component(_yc_cet_src_dir "${YUKICONNECTOR_CET_RUNTIME_DIR}" ABSOLUTE
+      BASE_DIR "${CMAKE_SOURCE_DIR}")
+    if(EXISTS "${_yc_cet_src_dir}/yukiihook-cet-runtime.json")
+      set(_yc_cet_dir "${_yc_cet_src_dir}")
+    endif()
+    unset(_yc_cet_src_dir)
+  endif()
+  set(_yc_cet_manifest_file "${_yc_cet_dir}/yukiihook-cet-runtime.json")
+  if(NOT EXISTS "${_yc_cet_manifest_file}" OR IS_DIRECTORY "${_yc_cet_manifest_file}")
+    message(FATAL_ERROR
+      "Missing CET runtime manifest in '${_yc_cet_dir}': yukiihook-cet-runtime.json")
+  endif()
+  set(_yc_cet_ndk_file "${_yc_cet_ndk_dir}/source.properties")
+  if(NOT _yc_cet_ndk_dir OR NOT EXISTS "${_yc_cet_ndk_file}")
+    message(FATAL_ERROR "Cannot validate CET runtime NDK revision against '${_yc_cet_ndk_file}'")
+  endif()
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${_yc_cet_manifest_file}" "${_yc_cet_ndk_file}")
+  file(READ "${_yc_cet_manifest_file}" _yc_cet_manifest)
+  foreach(_yc_cet_key IN ITEMS abi api ndk_revision llvm_revision)
+    string(JSON _yc_cet_${_yc_cet_key} GET "${_yc_cet_manifest}" "${_yc_cet_key}")
+  endforeach()
+  file(STRINGS "${_yc_cet_ndk_file}" _yc_cet_ndk_line REGEX "^Pkg.Revision[ \t]*=")
+  string(REGEX REPLACE "^Pkg.Revision[ \t]*=[ \t]*" "" _yc_cet_ndk "${_yc_cet_ndk_line}")
+  string(REGEX REPLACE "^[Aa][Nn][Dd][Rr][Oo][Ii][Dd]-" "" _yc_cet_target_api
+    "${_yukiconnector_api}")
+  if(DEFINED "NDK_PLATFORM_ALIAS_${_yc_cet_target_api}")
+    string(REGEX REPLACE "^[Aa][Nn][Dd][Rr][Oo][Ii][Dd]-" "" _yc_cet_target_api
+      "${NDK_PLATFORM_ALIAS_${_yc_cet_target_api}}")
+  endif()
+  if(EXISTS "${_yc_cet_ndk_dir}/meta/platforms.json")
+    file(READ "${_yc_cet_ndk_dir}/meta/platforms.json" _yc_cet_platforms_json)
+    string(JSON _yc_cet_alias_api ERROR_VARIABLE _yc_cet_alias_err
+      GET "${_yc_cet_platforms_json}" "aliases" "${_yc_cet_target_api}")
+    if(NOT _yc_cet_alias_err AND _yc_cet_alias_api MATCHES "^[0-9]+$")
+      set(_yc_cet_target_api "${_yc_cet_alias_api}")
+    endif()
+    unset(_yc_cet_alias_api)
+    unset(_yc_cet_alias_err)
+    unset(_yc_cet_platforms_json)
+  endif()
+  if(NOT _yc_cet_abi STREQUAL _yukiconnector_abi OR
+     NOT _yc_cet_api STREQUAL _yc_cet_target_api OR
+     NOT _yc_cet_ndk_revision STREQUAL _yc_cet_ndk OR
+     NOT _yc_cet_llvm_revision STREQUAL "2d287f51eff2a5fbf84458a33f7fb2493cf67965")
+    message(FATAL_ERROR "CET runtime ABI, API, NDK or LLVM revision does not match this SDK")
+  endif()
+  unset(_yc_cet_manifest_file)
+  unset(_yc_cet_manifest)
+  unset(_yc_cet_key)
+  unset(_yc_cet_abi)
+  unset(_yc_cet_api)
+  unset(_yc_cet_ndk_revision)
+  unset(_yc_cet_llvm_revision)
+  unset(_yc_cet_ndk_dir)
+  unset(_yc_cet_ndk_file)
+  unset(_yc_cet_ndk_line)
+  unset(_yc_cet_ndk)
+  unset(_yc_cet_target_api)
+  set(_yc_cet_required crtbegin_so.o crtend_so.o libunwind.a LICENSE-libunwind.txt)
+  if(_yukiconnector_abi STREQUAL "x86")
+    list(APPEND _yc_cet_required libclang_rt.builtins-i686-android.a LICENSE-compiler-rt.txt)
+  endif()
+  foreach(_yc_cet_file IN LISTS _yc_cet_required)
+    set(_yc_cet_artifact "${_yc_cet_dir}/${_yc_cet_file}")
+    if(NOT EXISTS "${_yc_cet_artifact}" OR IS_DIRECTORY "${_yc_cet_artifact}")
+      message(FATAL_ERROR "Incomplete CET runtime overlay in '${_yc_cet_dir}': missing ${_yc_cet_file}")
+    endif()
+    file(SIZE "${_yc_cet_artifact}" _yc_cet_size)
+    if(_yc_cet_size EQUAL 0)
+      message(FATAL_ERROR "Empty CET runtime file in '${_yc_cet_dir}': ${_yc_cet_file}")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_yc_cet_artifact}")
+  endforeach()
+  unset(_yc_cet_artifact)
+  unset(_yc_cet_size)
+  unset(_yc_cet_required)
+  unset(_yc_cet_file)
+endif()
+set(_YUKICONNECTOR_RESOLVED_CET_DIR "${_yc_cet_dir}" CACHE INTERNAL "")
+
+function(_yukiconnector_select_clang_lto_archiver)
+  if(NOT YUKICONNECTOR_LTO OR NOT YUKICONNECTOR_LIBRARY_TYPE STREQUAL "STATIC" OR
+     NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    return()
+  endif()
+  set(_yc_ar "${CMAKE_CXX_COMPILER_AR}")
+  if(NOT _yc_ar OR NOT EXISTS "${_yc_ar}")
+    execute_process(
+      COMMAND "${CMAKE_CXX_COMPILER}" -print-prog-name=llvm-ar
+      OUTPUT_VARIABLE _yc_ar_probe
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET)
+    if(_yc_ar_probe AND IS_ABSOLUTE "${_yc_ar_probe}" AND EXISTS "${_yc_ar_probe}")
+      set(_yc_ar "${_yc_ar_probe}")
+    else()
+      find_program(_yc_ar_found NAMES llvm-ar)
+      if(_yc_ar_found)
+        set(_yc_ar "${_yc_ar_found}")
+      endif()
+      unset(_yc_ar_found CACHE)
+    endif()
+  endif()
+  if(_yc_ar AND EXISTS "${_yc_ar}")
+    set(CMAKE_AR "${_yc_ar}" PARENT_SCOPE)
+  endif()
+  set(_yc_ranlib "${CMAKE_CXX_COMPILER_RANLIB}")
+  if(NOT _yc_ranlib OR NOT EXISTS "${_yc_ranlib}")
+    execute_process(
+      COMMAND "${CMAKE_CXX_COMPILER}" -print-prog-name=llvm-ranlib
+      OUTPUT_VARIABLE _yc_ranlib_probe
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET)
+    if(_yc_ranlib_probe AND IS_ABSOLUTE "${_yc_ranlib_probe}" AND EXISTS "${_yc_ranlib_probe}")
+      set(_yc_ranlib "${_yc_ranlib_probe}")
+    else()
+      find_program(_yc_ranlib_found NAMES llvm-ranlib)
+      if(_yc_ranlib_found)
+        set(_yc_ranlib "${_yc_ranlib_found}")
+      endif()
+      unset(_yc_ranlib_found CACHE)
+    endif()
+  endif()
+  if(_yc_ranlib AND EXISTS "${_yc_ranlib}")
+    set(CMAKE_RANLIB "${_yc_ranlib}" PARENT_SCOPE)
+  endif()
+endfunction()
+_yukiconnector_select_clang_lto_archiver()
 
 set(_yc_lto_flag "-flto=full")
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
@@ -326,6 +469,24 @@ if(YUKICONNECTOR_ENABLE_PLT)
           "$<$<NOT:$<CONFIG:Debug>>:-ffunction-sections>"
           "$<$<NOT:$<CONFIG:Debug>>:-fdata-sections>")
       endif()
+      if(_yc_cet_dir)
+        target_link_options(yukiplt PRIVATE "-B${_yc_cet_dir}/")
+        target_link_libraries(yukiplt PRIVATE "${_yc_cet_dir}/libunwind.a")
+        if(_yukiconnector_abi STREQUAL "x86")
+          target_link_libraries(yukiplt PRIVATE
+            "${_yc_cet_dir}/libclang_rt.builtins-i686-android.a")
+        endif()
+        set_property(TARGET yukiplt APPEND PROPERTY LINK_DEPENDS
+          "${_yc_cet_dir}/crtbegin_so.o"
+          "${_yc_cet_dir}/crtend_so.o"
+          "${_yc_cet_dir}/yukiihook-cet-runtime.json"
+          "${PROJECT_SOURCE_DIR}/cmake/CheckCetProperty.cmake")
+        add_custom_command(TARGET yukiplt POST_BUILD
+          COMMAND "${CMAKE_COMMAND}" "-DREADELF=${CMAKE_READELF}"
+            "-DFILE=$<TARGET_FILE:yukiplt>" "-DABI=${_yukiconnector_abi}"
+            -P "${PROJECT_SOURCE_DIR}/cmake/CheckCetProperty.cmake"
+          VERBATIM)
+      endif()
     endif()
     if(NOT TARGET YukiPLT::yukiplt)
       message(FATAL_ERROR
@@ -380,6 +541,10 @@ if(YUKICONNECTOR_ENABLE_IHOOK)
         set(YUKIIHOOK_SYSTEM_PHDR_ITERATOR "${YUKICONNECTOR_SYSTEM_PHDR_ITERATOR}" CACHE STRING
           "Optional custom dl_iterate_phdr-compatible symbol for system ELF enumeration" FORCE)
       endif()
+      if(_yc_cet_dir)
+        set(YUKIIHOOK_CET_RUNTIME_DIR "${_yc_cet_dir}" CACHE PATH
+          "Prepared Intel Android CET runtime overlay" FORCE)
+      endif()
       add_subdirectory("${_yc_ihook_dir}" "${CMAKE_CURRENT_BINARY_DIR}/deps/yukiihook")
       get_property(_yc_ihook_overrides DIRECTORY "${_yc_ihook_dir}" PROPERTY YUKIIHOOK_PARENT_OVERRIDES)
       foreach(_yc_feature IN LISTS _yc_ihook_requested)
@@ -421,6 +586,7 @@ if(YUKICONNECTOR_ENABLE_IHOOK)
   endif()
 endif()
 
+unset(_yc_cet_dir)
 unset(_yc_cfg_upper)
 unset(_yc_single_lto_active)
 unset(_yc_lto_flag)

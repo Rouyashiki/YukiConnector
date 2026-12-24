@@ -46,7 +46,7 @@ from leaving the callback. Copy any strings needed beyond the callback.
 | PLT-first hybrid hook | `hybrid_install`, `hybrid_load_original`, `hybrid_uninstall`, `hybrid_abandon` | `HybridHook` |
 | Stealth session & managed fork | `stealth_operation_*`, `stealth_external_*`, `stealth_dispatch_allowed`, `stealth_set_recovery`, `stealth_recovery_pending`, `stealth_retirement_window_ready`, `stealth_maps_cache_opaque`, `stealth_capture_maps`, `stealth_invalidate_fork_cache`, `stealth_cache_window_active`, `stealth_shutdown`, `stealth_set_underlying_fork`, `stealth_underlying_fork`, `stealth_fork` | `stealth::{Operation, ExternalScope, dispatch_allowed, set_recovery, recovery_pending, retirement_window_ready, maps_cache, capture_maps, unhook, invalidate_fork_cache, cache_window_active, shutdown, set_underlying_fork, underlying_fork, fork_process}` |
 | Scoped unwind bridge | `unwind_bridge_configure`, `unwind_bridge_attach`, `unwind_bridge_detach`, `unwind_bridge_recover`, `unwind_bridge_has_active_hooks`, `unwind_bridge_trim_idle_storage` | `unwind_bridge::{Config, Binding, configure, attach, detach, recover, has_active_hooks, trim_idle_storage}` |
-| Zero-shadow-registry inline & symbol forwarding | `inline_install*`, `inline_uninstall`, `inline_chain_*`, `inline_drain_and_check_idle`, `inline_attach`, `inline_detach`, `symbol_install*`, `symbol_chain_add`, `symbol_attach`, `symbol_uninstall` | `inline_*`, `symbol_*`, `Runtime::{hook,chain,attach}_{inline,symbol}*` |
+| Zero-shadow-registry inline & symbol forwarding | `inline_install*`, `inline_uninstall`, `inline_chain_*`, `inline_drain_and_check_idle`, `inline_attach`, `inline_detach`, `symbol_install*`, `symbol_chain_add`, `symbol_attach`, `symbol_uninstall`, `resolve_image_symbol`, `enumerate_image_symbols`, `register_unwind_provider` (`x86_64`/`i386` only) | `inline_*`, `symbol_*`, `resolve_image_symbol`, `enumerate_image_symbols`, `register_unwind_provider` (`x86_64`/`i386` only), `Runtime::{hook,chain,attach}_{inline,symbol}*`, `Runtime::register_unwind_provider` (`x86_64`/`i386` only) |
 
 Call and use `stealth::maps_cache()` / `yukiconnector_c_stealth_maps_cache_opaque()`
 and `stealth::capture_maps()` / `yukiconnector_c_stealth_capture_maps()` only while
@@ -69,3 +69,14 @@ YukiConnector never duplicates `YukiPLT` or `YukiIhook` handle registries:
   automatically shares one `SlotInterceptor` across bindings resolving to the
   same target address and splits dedicated `SlotInterceptor`s whenever
   simultaneously live images bind the symbol to distinct provider addresses.
+- On `x86_64` and `i386` (`#if YUKICONNECTOR_HAS_IHOOK && (YUKIIHOOK_ARCH_X64 || YUKIIHOOK_ARCH_X86)`),
+  `yukiconnector_c_register_unwind_provider`, `yukiconnector::register_unwind_provider`,
+  and `Runtime::register_unwind_provider` forward a system-loaded module's
+  (main executable, system `dlopen` DSO, or the SDK's own image) hidden static
+  `_Unwind_GetIP` / `_Unwind_SetGR` / `_Unwind_SetIP` / `_Unwind_Resume` table to
+  `YukiIhook` with unified `ErrorInfo` mapping. Call the zero-argument C++ helper
+  inside each system-loaded module that links a hidden static unwinder before
+  publishing hooks through which its C++ exceptions may propagate. A successful
+  registration pins that unwinder image for the lifetime of the SDK instance (no
+  unregister operation is provided); private `YukiLinker` modules are outside the
+  system loader table and return `YUKICONNECTOR_C_NOT_FOUND` (`Status::kNotFound`).
