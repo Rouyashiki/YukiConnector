@@ -441,12 +441,18 @@ void test_runtime_rules_and_slot_bridges() {
              stats.active_rules == 1U);
 
   bool manual_sync = true;
-#if YUKICONNECTOR_HAS_IHOOK && YUKIIHOOK_ARCH_SUPPORTED
+#if YUKICONNECTOR_HAS_IHOOK
+  bool observer_receives_events = false;
   yukiihook_c_linker_monitor_info minfo{};
   minfo.struct_size = sizeof(minfo);
-  if (yukiihook_c_get_linker_monitor_info(&minfo) == YUKIIHOOK_C_SUCCESS &&
-      minfo.mode == YUKIIHOOK_C_LINKER_MONITOR_NATIVE_ACTIVE) {
-    manual_sync = false;
+  if (yukiihook_c_get_linker_monitor_info(&minfo) == YUKIIHOOK_C_SUCCESS) {
+    if (minfo.mode == YUKIIHOOK_C_LINKER_MONITOR_NATIVE_ACTIVE) {
+      manual_sync = false;
+      observer_receives_events = true;
+    } else if (minfo.mode == YUKIIHOOK_C_LINKER_MONITOR_PROVIDER_ONLY ||
+               minfo.mode == YUKIIHOOK_C_LINKER_MONITOR_UNAVAILABLE) {
+      observer_receives_events = true;
+    }
   }
 #endif
 
@@ -466,14 +472,18 @@ void test_runtime_rules_and_slot_bridges() {
   TEST_CHECK(dlclose(h1) == 0);
   if (manual_sync) {
 #if YUKICONNECTOR_HAS_IHOOK
-    yukiihook_c_image_view unmapped_view{};
-    unmapped_view.struct_size = sizeof(unmapped_view);
-    unmapped_view.load_bias = h1_sys_img.load_bias;
-    unmapped_view.program_headers = h1_sys_img.program_headers;
-    unmapped_view.program_header_count = h1_sys_img.program_header_count;
-    unmapped_view.name = "libyukiconnector_dlopen_target.so";
-    TEST_CHECK(yukiihook_c_notify_image_event(YUKIIHOOK_C_IMAGE_EVENT_UNMAPPED, &unmapped_view) ==
-               YUKIIHOOK_C_SUCCESS);
+    if (observer_receives_events) {
+      yukiihook_c_image_view unmapped_view{};
+      unmapped_view.struct_size = sizeof(unmapped_view);
+      unmapped_view.load_bias = h1_sys_img.load_bias;
+      unmapped_view.program_headers = h1_sys_img.program_headers;
+      unmapped_view.program_header_count = h1_sys_img.program_header_count;
+      unmapped_view.name = "libyukiconnector_dlopen_target.so";
+      TEST_CHECK(yukiihook_c_notify_image_event(YUKIIHOOK_C_IMAGE_EVENT_UNMAPPED, &unmapped_view) ==
+                 YUKIIHOOK_C_SUCCESS);
+    } else {
+      TEST_CHECK(rules.release_image(h1_sys_img).ok() && rules.prune_history().ok());
+    }
 #else
     TEST_CHECK(rules.release_image(h1_sys_img).ok() && rules.prune_history().ok());
 #endif
@@ -590,97 +600,111 @@ void test_runtime_rules_and_slot_bridges() {
              munmap(opt_pages, ps * 2U) == 0);
 #endif
 
-  size_t bonus_500 = 500U;
-  yukiconnector::PltClosureHook chook;
-  TEST_CHECK(chook
-                 .install_soname("libyukiconnector_dlopen_target.so", "strlen", plt_closure_strlen,
-                                 &bonus_500)
-                 .ok());
-  TEST_CHECK(chook
-                 .install_soname("libyukiconnector_dlopen_target.so", "strlen", plt_closure_strlen,
-                                 &bonus_500)
-                 .status == yukiconnector::Status::kAlreadyActive);
-  TEST_CHECK(measure_fn2("test") == 504U && chook.uninstall().ok() &&
-             chook.load_original<StrlenFn>() != nullptr);
-  {
-    yukiconnector::PltClosureHook abandoned_probe;
-    abandoned_probe.abandon();
-    TEST_CHECK(abandoned_probe
+  if (yukiconnector::has_feature(yukiconnector::Feature::kPltClosure)) {
+    size_t bonus_500 = 500U;
+    yukiconnector::PltClosureHook chook;
+    TEST_CHECK(chook
+                   .install_soname("libyukiconnector_dlopen_target.so", "strlen",
+                                   plt_closure_strlen, &bonus_500)
+                   .ok());
+    TEST_CHECK(chook
                    .install_soname("libyukiconnector_dlopen_target.so", "strlen",
                                    plt_closure_strlen, &bonus_500)
                    .status == yukiconnector::Status::kAlreadyActive);
-  }
+    TEST_CHECK(measure_fn2("test") == 504U && chook.uninstall().ok() &&
+               chook.load_original<StrlenFn>() != nullptr);
+    {
+      yukiconnector::PltClosureHook abandoned_probe;
+      abandoned_probe.abandon();
+      TEST_CHECK(abandoned_probe
+                     .install_soname("libyukiconnector_dlopen_target.so", "strlen",
+                                     plt_closure_strlen, &bonus_500)
+                     .status == yukiconnector::Status::kAlreadyActive);
+    }
 
-  static yukiihook::OriginalSlot<StrlenFn> noexcept_slot;
-  noexcept_slot.clear();
-  yukiconnector::PltChain pchain;
-  TEST_CHECK(pchain.create(dl_img, fn_sel).ok() && pchain.active() && pchain.slot() != nullptr);
-  const auto n1 = pchain.add(
-      +[](const char* s) noexcept -> size_t { return noexcept_slot.load()(s) + 300U; },
-      &noexcept_slot);
-  const auto n2 = pchain.add(
-      +[](const char* s) noexcept -> size_t {
-        return yukiihook::current_original<StrlenFn>()(s) + 10U;
-      },
-      nullptr);
-  TEST_CHECK(n1.ok() && n2.ok() && measure_fn2("hello") == 315U);
-  TEST_CHECK(pchain.remove(n2.value).ok() && pchain.remove(n1.value).ok() &&
-             pchain.destroy().ok() && !pchain.active());
+    static yukiihook::OriginalSlot<StrlenFn> noexcept_slot;
+    noexcept_slot.clear();
+    yukiconnector::PltChain pchain;
+    TEST_CHECK(pchain.create(dl_img, fn_sel).ok() && pchain.active() && pchain.slot() != nullptr);
+    const auto n1 = pchain.add(
+        +[](const char* s) noexcept -> size_t { return noexcept_slot.load()(s) + 300U; },
+        &noexcept_slot);
+    const auto n2 = pchain.add(
+        +[](const char* s) noexcept -> size_t {
+          return yukiihook::current_original<StrlenFn>()(s) + 10U;
+        },
+        nullptr);
+    TEST_CHECK(n1.ok() && n2.ok() && measure_fn2("hello") == 315U);
+    TEST_CHECK(pchain.remove(n2.value).ok() && pchain.remove(n1.value).ok() &&
+               pchain.destroy().ok() && !pchain.active());
 
-  yukiconnector::PltListenerHub lhub;
-  TEST_CHECK(lhub.create_soname("libyukiconnector_dlopen_target.so", "strlen").ok() &&
-             lhub.active() && lhub.slot() != nullptr);
-  yukiihook::InvocationListener lspec{};
-  lspec.on_enter = [](yukiihook_c_invocation_context* ctx) {
-    ctx->invocation_data[0] = 0xabcdef01ULL;
-    errno = EPERM;
-  };
-  lspec.on_leave = [](yukiihook_c_invocation_context* ctx) {
-    TEST_CHECK(ctx->invocation_data[0] == 0xabcdef01ULL);
+    if (yukiihook::has_feature(yukiihook::Feature::kInvocationListener)) {
+      yukiconnector::PltListenerHub lhub;
+      TEST_CHECK(lhub.create_soname("libyukiconnector_dlopen_target.so", "strlen").ok() &&
+                 lhub.active() && lhub.slot() != nullptr);
+      yukiihook::InvocationListener lspec{};
+      lspec.on_enter = [](yukiihook_c_invocation_context* ctx) {
+        ctx->invocation_data[0] = 0xabcdef01ULL;
+        errno = EPERM;
+      };
+      lspec.on_leave = [](yukiihook_c_invocation_context* ctx) {
+        TEST_CHECK(ctx->invocation_data[0] == 0xabcdef01ULL);
 #if defined(__aarch64__)
-    ctx->cpu_context->regs.arm64.x[0] += 70ULL;
+        ctx->cpu_context->regs.arm64.x[0] += 70ULL;
 #elif defined(__arm__)
-    ctx->cpu_context->regs.arm32.r[0] += 70U;
+        ctx->cpu_context->regs.arm32.r[0] += 70U;
 #elif defined(__x86_64__) && !defined(__ILP32__)
-    ctx->cpu_context->regs.x64.rax += 70ULL;
+        ctx->cpu_context->regs.x64.rax += 70ULL;
 #elif defined(__i386__)
-    ctx->cpu_context->regs.x86.eax += 70U;
+        ctx->cpu_context->regs.x86.eax += 70U;
 #endif
-    errno = EACCES;
-  };
-  const auto lnode = lhub.add(lspec);
-  errno = ENOENT;
-  TEST_CHECK(lnode.ok() && measure_fn2("test") == 74U && errno == ENOENT);
-  TEST_CHECK(lhub.remove(lnode.value).ok() && lhub.destroy().ok() && !lhub.active());
+        errno = EACCES;
+      };
+      const auto lnode = lhub.add(lspec);
+      errno = ENOENT;
+      TEST_CHECK(lnode.ok() && measure_fn2("test") == 74U && errno == ENOENT);
+      TEST_CHECK(lhub.remove(lnode.value).ok() && lhub.destroy().ok() && !lhub.active());
+    }
 
-  size_t closure_rule_bonus = 700U;
-  const auto cr1 = rules.add_closure_rule(img_sel, fn_sel, plt_closure_strlen, &closure_rule_bonus);
-  yukiplt_c_image_selector peer_sel = img_sel;
-  peer_sel.name = "libyukiconnector_dlopen_peer.so";
-  const auto cr2 =
-      rules.add_closure_rule(peer_sel, fn_sel, plt_closure_strlen, &closure_rule_bonus);
-  TEST_CHECK(cr1.ok() && cr2.ok());
-  void* h_peer = open_fixture_dso("libyukiconnector_dlopen_peer.so");
-  TEST_CHECK(h_peer != nullptr && rules.refresh().ok());
-  yukiplt_c_image peer_sys_img{};
-  if (manual_sync) {
-    TEST_CHECK(yukiplt_c_image_from_soname("libyukiconnector_dlopen_peer.so", &peer_sys_img).code ==
-               YUKIPLT_C_SUCCESS);
+    size_t closure_rule_bonus = 700U;
+    const auto cr1 =
+        rules.add_closure_rule(img_sel, fn_sel, plt_closure_strlen, &closure_rule_bonus);
+    yukiplt_c_image_selector peer_sel = img_sel;
+    peer_sel.name = "libyukiconnector_dlopen_peer.so";
+    const auto cr2 =
+        rules.add_closure_rule(peer_sel, fn_sel, plt_closure_strlen, &closure_rule_bonus);
+    TEST_CHECK(cr1.ok() && cr2.ok());
+    void* h_peer = open_fixture_dso("libyukiconnector_dlopen_peer.so");
+    TEST_CHECK(h_peer != nullptr && rules.refresh().ok());
+    yukiplt_c_image peer_sys_img{};
+    if (manual_sync) {
+      TEST_CHECK(
+          yukiplt_c_image_from_soname("libyukiconnector_dlopen_peer.so", &peer_sys_img).code ==
+          YUKIPLT_C_SUCCESS);
+    }
+    auto peer_measure = reinterpret_cast<StrlenFn>(
+        reinterpret_cast<uintptr_t>(dlsym(h_peer, "yukiconnector_dlopen_measure_str")));
+    TEST_CHECK(peer_measure != nullptr && measure_fn2("abc") == 703U &&
+               peer_measure("abcd") == 704U);
+    TEST_CHECK(dlclose(h_peer) == 0);
+    if (manual_sync) {
+      TEST_CHECK(rules.release_image(peer_sys_img).ok() && rules.prune_history().ok());
+    }
+    void* h_peer2 = open_fixture_dso("libyukiconnector_dlopen_peer.so");
+    TEST_CHECK(h_peer2 != nullptr && rules.refresh().ok());
+    auto peer_measure2 = reinterpret_cast<StrlenFn>(
+        reinterpret_cast<uintptr_t>(dlsym(h_peer2, "yukiconnector_dlopen_measure_str")));
+    TEST_CHECK(peer_measure2 != nullptr && peer_measure2("abcde") == 705U);
+    TEST_CHECK(rules.remove_rule(cr1.value).ok() && rules.remove_rule(cr2.value).ok());
+    TEST_CHECK(dlclose(h_peer2) == 0);
+  } else {
+    size_t bonus_500 = 500U;
+    yukiconnector::PltClosureHook chook;
+    TEST_CHECK(chook
+                   .install_soname("libyukiconnector_dlopen_target.so", "strlen",
+                                   plt_closure_strlen, &bonus_500)
+                   .status == yukiconnector::Status::kFeatureDisabled);
   }
-  auto peer_measure = reinterpret_cast<StrlenFn>(
-      reinterpret_cast<uintptr_t>(dlsym(h_peer, "yukiconnector_dlopen_measure_str")));
-  TEST_CHECK(peer_measure != nullptr && measure_fn2("abc") == 703U && peer_measure("abcd") == 704U);
-  TEST_CHECK(dlclose(h_peer) == 0);
-  if (manual_sync) {
-    TEST_CHECK(rules.release_image(peer_sys_img).ok() && rules.prune_history().ok());
-  }
-  void* h_peer2 = open_fixture_dso("libyukiconnector_dlopen_peer.so");
-  TEST_CHECK(h_peer2 != nullptr && rules.refresh().ok());
-  auto peer_measure2 = reinterpret_cast<StrlenFn>(
-      reinterpret_cast<uintptr_t>(dlsym(h_peer2, "yukiconnector_dlopen_measure_str")));
-  TEST_CHECK(peer_measure2 != nullptr && peer_measure2("abcde") == 705U);
-  TEST_CHECK(rules.remove_rule(cr1.value).ok() && rules.remove_rule(cr2.value).ok());
-  TEST_CHECK(dlclose(h_peer2) == 0);
 #endif
 #endif
 

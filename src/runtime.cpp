@@ -1096,6 +1096,13 @@ int32_t attach_linker_internal(yukiconnector_c_runtime* rt, yukilinker_c_runtime
     return status;
   };
 
+  const bool manage_mux_observer = (rt->flags & YUKICONNECTOR_C_MANAGE_LINKER_OBSERVER) != 0U;
+#if YUKICONNECTOR_HAS_PLT
+  if (manage_mux_observer && rt->rule_driver != nullptr && rt->rule_driver_ops != nullptr) {
+    rt->rule_driver_ops->set_mux_attached(rt->rule_driver, true);
+  }
+#endif
+
 #if YUKICONNECTOR_HAS_IHOOK
   if ((rt->flags & YUKICONNECTOR_C_MANAGE_IMAGE_PROVIDER) != 0U) {
     yukiihook_c_image_provider prov{};
@@ -1103,15 +1110,22 @@ int32_t attach_linker_internal(yukiconnector_c_runtime* rt, yukilinker_c_runtime
     const int32_t prov_rc = yukiihook_c_set_image_provider(&prov);
     if (prov_rc != YUKIIHOOK_C_SUCCESS) return rollback(set_ihook_error(out_err, prov_rc));
     __atomic_store_n(&rt->provider_registered, 1, __ATOMIC_RELEASE);
+#if YUKICONNECTOR_HAS_PLT
+    if (rt->rule_driver != nullptr && rt->rule_driver_ops != nullptr) {
+      const int32_t obs_rc = rt->rule_driver_ops->ensure_ihook_observer(rt->rule_driver, out_err);
+      if (obs_rc != YUKICONNECTOR_C_OK) return rollback(obs_rc);
+    }
+#endif
   }
 #endif
 
-  if ((rt->flags & YUKICONNECTOR_C_MANAGE_LINKER_OBSERVER) != 0U) {
+  if (manage_mux_observer) {
 #if YUKICONNECTOR_HAS_IHOOK
     if (__atomic_load_n(&rt->provider_registered, __ATOMIC_ACQUIRE) != 0) {
       const int32_t mobs_rc = yukiihook_c_register_image_observer(
           mux_ihook_pre_unmap_check_observer, rt, &rt->mux_pre_unmap_observer);
-      if (mobs_rc != YUKIIHOOK_C_SUCCESS && mobs_rc != YUKIIHOOK_C_FEATURE_DISABLED) {
+      if (mobs_rc != YUKIIHOOK_C_SUCCESS && mobs_rc != YUKIIHOOK_C_FEATURE_DISABLED &&
+          mobs_rc != YUKIIHOOK_C_UNSUPPORTED_PLATFORM) {
         return rollback(set_ihook_error(out_err, mobs_rc));
       }
       if (mobs_rc == YUKIIHOOK_C_SUCCESS && rt->mux_pre_unmap_observer != nullptr) {
@@ -1127,11 +1141,6 @@ int32_t attach_linker_internal(yukiconnector_c_runtime* rt, yukilinker_c_runtime
     const uint32_t obs_rc = yukilinker_c_image_observer_bind(linker, &obs);
     if (obs_rc != YUKILINKER_C_OK) return rollback(set_linker_error(out_err, obs_rc));
     __atomic_store_n(&rt->observer_registered, 1, __ATOMIC_RELEASE);
-#if YUKICONNECTOR_HAS_PLT
-    if (rt->rule_driver != nullptr && rt->rule_driver_ops != nullptr) {
-      rt->rule_driver_ops->set_mux_attached(rt->rule_driver, true);
-    }
-#endif
   }
 
   rt->provider_core.table.seed_from_runtime(linker);

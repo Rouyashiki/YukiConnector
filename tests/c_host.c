@@ -1242,6 +1242,9 @@ static int run_c_host_checks(void) {
       C_CHECK(yukiconnector_c_inline_install(NULL, (void*)(uintptr_t)&bus_subscribe, NULL,
                                              &bad_orig, &bad_hook,
                                              &merr) == YUKICONNECTOR_C_NULL_POINTER);
+      C_CHECK(yukiconnector_c_inline_chain_unhook(NULL, (void*)(uintptr_t)&bus_subscribe,
+                                                  YUKIIHOOK_C_UNHOOK_RESTORE_BYTES,
+                                                  &merr) == YUKICONNECTOR_C_NULL_POINTER);
       yukiihook_c_flight_record recs[4];
       size_t before_n = 0U;
       if (has_recorder) {

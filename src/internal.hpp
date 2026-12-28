@@ -531,6 +531,8 @@ struct RuleDriverRuntimeOps {
   yukiplt_c_rules* (*borrow_rules)(yukiconnector_c_rule_driver* drv) noexcept;
   const yukiplt_c_rules* (*borrow_rules_const)(const yukiconnector_c_rule_driver* drv) noexcept;
   void (*set_mux_attached)(yukiconnector_c_rule_driver* drv, bool attached) noexcept;
+  int32_t (*ensure_ihook_observer)(yukiconnector_c_rule_driver* drv,
+                                   yukiconnector_c_error_info* out_err) noexcept;
   void (*reset_after_fork_child)(yukiconnector_c_rule_driver* drv) noexcept;
   void (*on_private_pre_init)(yukiconnector_c_rule_driver* drv, uintptr_t load_bias,
                               const void* phdrs, size_t phnum, uint64_t instance_token,

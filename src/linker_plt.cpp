@@ -83,6 +83,8 @@ struct yukiconnector_c_rule_driver {
   size_t unloading_cursor = 0U;
 #if YUKICONNECTOR_HAS_IHOOK
   yukiihook_c_image_observer* ihook_observer = nullptr;
+  yukiihook_c_image_observer* pending_ihook_observer = nullptr;
+  uint32_t observer_op_pid = 0U;
   TrackedSlotEntry inline_slots[16]{};
   TrackedSlotEntry* heap_slots = nullptr;
   size_t slot_count = 0U;
@@ -94,6 +96,8 @@ struct yukiconnector_c_rule_driver {
 namespace yukiconnector::internal {
 
 void rule_driver_set_mux_attached(yukiconnector_c_rule_driver* drv, bool attached) noexcept;
+[[nodiscard]] int32_t rule_driver_ensure_ihook_observer(
+    yukiconnector_c_rule_driver* drv, yukiconnector_c_error_info* out_err) noexcept;
 void rule_driver_reset_after_fork_child(yukiconnector_c_rule_driver* drv) noexcept;
 void rule_driver_on_private_pre_init(yukiconnector_c_rule_driver* drv, uintptr_t load_bias,
                                      const void* phdrs, size_t phnum, uint64_t instance_token,
@@ -112,6 +116,7 @@ namespace {
 
 #if YUKICONNECTOR_HAS_IHOOK
 #define YC_OBSERVER_DETACHING (reinterpret_cast<yukiihook_c_image_observer*>(uintptr_t{1U}))
+#define YC_OBSERVER_REGISTERING (reinterpret_cast<yukiihook_c_image_observer*>(uintptr_t{2U}))
 #endif
 
 void free_unloading_overflow_locked(yukiconnector_c_rule_driver* drv) noexcept {
@@ -1191,8 +1196,74 @@ void rule_driver_set_mux_attached(yukiconnector_c_rule_driver* drv, bool attache
   if (drv != nullptr) __atomic_store_n(&drv->mux_attached, attached ? 1 : 0, __ATOMIC_RELEASE);
 }
 
+void reconcile_forked_observer_locked(yukiconnector_c_rule_driver* drv) noexcept {
+#if YUKICONNECTOR_HAS_IHOOK
+  if ((drv->ihook_observer == YC_OBSERVER_REGISTERING ||
+       drv->ihook_observer == YC_OBSERVER_DETACHING) &&
+      drv->observer_op_pid != current_pid()) {
+    drv->ihook_observer = __atomic_load_n(&drv->pending_ihook_observer, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&drv->pending_ihook_observer, nullptr, __ATOMIC_RELAXED);
+    drv->observer_op_pid = 0U;
+  }
+#else
+  (void)drv;
+#endif
+}
+
+int32_t rule_driver_ensure_ihook_observer(yukiconnector_c_rule_driver* drv,
+                                          yukiconnector_c_error_info* out_err) noexcept {
+  if (drv == nullptr) return set_ok(out_err);
+#if YUKICONNECTOR_HAS_IHOOK
+  const uint32_t self_pid = current_pid();
+  for (;;) {
+    drv->lock.lock();
+    reconcile_forked_observer_locked(drv);
+    if (__atomic_load_n(&drv->active, __ATOMIC_RELAXED) == 0) {
+      drv->lock.unlock();
+      return set_ok(out_err);
+    }
+    if (drv->ihook_observer == YC_OBSERVER_REGISTERING) {
+      drv->lock.unlock();
+      sched_yield();
+      continue;
+    }
+    if (drv->ihook_observer != nullptr) {
+      drv->lock.unlock();
+      return set_ok(out_err);
+    }
+    __atomic_store_n(&drv->pending_ihook_observer, nullptr, __ATOMIC_RELAXED);
+    drv->observer_op_pid = self_pid;
+    drv->ihook_observer = YC_OBSERVER_REGISTERING;
+    drv->lock.unlock();
+    break;
+  }
+
+  const int32_t obs_rc =
+      yukiihook_c_register_image_observer(on_ihook_image_event, drv, &drv->pending_ihook_observer);
+  drv->lock.lock();
+  if (drv->ihook_observer == YC_OBSERVER_REGISTERING && drv->observer_op_pid == self_pid) {
+    yukiihook_c_image_observer* registered =
+        __atomic_load_n(&drv->pending_ihook_observer, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&drv->pending_ihook_observer, nullptr, __ATOMIC_RELAXED);
+    drv->observer_op_pid = 0U;
+    drv->ihook_observer = (obs_rc == YUKIIHOOK_C_SUCCESS) ? registered : nullptr;
+  }
+  drv->lock.unlock();
+  if (obs_rc == YUKIIHOOK_C_FEATURE_DISABLED || obs_rc == YUKIIHOOK_C_UNSUPPORTED_PLATFORM) {
+    return set_ok(out_err);
+  }
+  if (obs_rc != YUKIIHOOK_C_SUCCESS) {
+    return set_ihook_error(out_err, obs_rc);
+  }
+#endif
+  return set_ok(out_err);
+}
+
 void rule_driver_reset_after_fork_child(yukiconnector_c_rule_driver* drv) noexcept {
-  if (drv != nullptr) drv->lock.reset_after_fork_child();
+  if (drv != nullptr) {
+    drv->lock.reset_after_fork_child();
+    reconcile_forked_observer_locked(drv);
+  }
 }
 
 void rule_driver_on_private_pre_init(yukiconnector_c_rule_driver* drv, uintptr_t load_bias,
@@ -1323,7 +1394,8 @@ extern "C" int32_t yukiconnector_c_rule_driver_create(
 #if YUKICONNECTOR_HAS_IHOOK
   const int32_t obs_rc =
       yukiihook_c_register_image_observer(on_ihook_image_event, drv, &drv->ihook_observer);
-  if (obs_rc != YUKIIHOOK_C_SUCCESS && obs_rc != YUKIIHOOK_C_FEATURE_DISABLED) {
+  if (obs_rc != YUKIIHOOK_C_SUCCESS && obs_rc != YUKIIHOOK_C_FEATURE_DISABLED &&
+      obs_rc != YUKIIHOOK_C_UNSUPPORTED_PLATFORM) {
     __atomic_store_n(&drv->active, 0, __ATOMIC_RELEASE);
     (void)yukiplt_c_rules_destroy(&drv->rules);
     std::free(drv);
@@ -1384,13 +1456,18 @@ extern "C" int32_t yukiconnector_c_rule_driver_destroy(
 
     __atomic_store_n(&drv->active, 0, __ATOMIC_RELEASE);
 #if YUKICONNECTOR_HAS_IHOOK
-    if (drv->ihook_observer == YC_OBSERVER_DETACHING) {
+    const uint32_t self_pid = current_pid();
+    reconcile_forked_observer_locked(drv);
+    if (drv->ihook_observer == YC_OBSERVER_DETACHING ||
+        drv->ihook_observer == YC_OBSERVER_REGISTERING) {
       if (err.status == YUKICONNECTOR_C_OK) (void)set_connector_error(&err, YUKICONNECTOR_C_BUSY);
       drv->lock.unlock();
       return;
     }
     if (drv->ihook_observer != nullptr) {
       obs_to_unregister = drv->ihook_observer;
+      __atomic_store_n(&drv->pending_ihook_observer, obs_to_unregister, __ATOMIC_RELEASE);
+      drv->observer_op_pid = self_pid;
       drv->ihook_observer = YC_OBSERVER_DETACHING;
     }
     const bool closures_done = release_all_owned_closures_locked(drv, unhooked_cleanly);
@@ -1416,13 +1493,26 @@ extern "C" int32_t yukiconnector_c_rule_driver_destroy(
 
 #if YUKICONNECTOR_HAS_IHOOK
   if (obs_to_unregister != nullptr) {
+    const uint32_t self_pid = current_pid();
     const int32_t obs_rc = yukiihook_c_unregister_image_observer(obs_to_unregister);
+    const bool obs_gone = obs_rc == YUKIIHOOK_C_SUCCESS || obs_rc == YUKIIHOOK_C_NOT_FOUND ||
+                          obs_rc == YUKIIHOOK_C_FORK_CHILD_UNAVAILABLE;
+    if (obs_gone) {
+      __atomic_store_n(&drv->pending_ihook_observer, nullptr, __ATOMIC_RELEASE);
+    }
     drv->lock.lock();
-    if (obs_rc == YUKIIHOOK_C_SUCCESS || obs_rc == YUKIIHOOK_C_NOT_FOUND ||
-        obs_rc == YUKIIHOOK_C_FORK_CHILD_UNAVAILABLE) {
-      if (drv->ihook_observer == YC_OBSERVER_DETACHING) drv->ihook_observer = nullptr;
+    if (obs_gone) {
+      if (drv->ihook_observer == YC_OBSERVER_DETACHING && drv->observer_op_pid == self_pid) {
+        __atomic_store_n(&drv->pending_ihook_observer, nullptr, __ATOMIC_RELAXED);
+        drv->observer_op_pid = 0U;
+        drv->ihook_observer = nullptr;
+      }
     } else {
-      if (drv->ihook_observer == YC_OBSERVER_DETACHING) drv->ihook_observer = obs_to_unregister;
+      if (drv->ihook_observer == YC_OBSERVER_DETACHING && drv->observer_op_pid == self_pid) {
+        __atomic_store_n(&drv->pending_ihook_observer, nullptr, __ATOMIC_RELAXED);
+        drv->observer_op_pid = 0U;
+        drv->ihook_observer = obs_to_unregister;
+      }
       ready_to_free = false;
       if (err.status == YUKICONNECTOR_C_OK) (void)set_ihook_error(&err, obs_rc);
     }
@@ -1454,6 +1544,7 @@ extern "C" int32_t yukiconnector_c_rule_driver_add_rule(
   if (drv == nullptr || image_sel == nullptr || sel == nullptr || replacement == nullptr) {
     return set_connector_error(out_err, YUKICONNECTOR_C_NULL_POINTER);
   }
+  (void)rule_driver_ensure_ihook_observer(drv, nullptr);
   uint64_t local_id = 0ULL;
   uint64_t* id_dst = out_rule_id != nullptr ? out_rule_id : &local_id;
   return run_active_rule_op(drv, out_err, [&](yukiconnector_c_error_info* err) noexcept {
@@ -1473,6 +1564,7 @@ extern "C" int32_t yukiconnector_c_rule_driver_add_function_rule(
   if (drv == nullptr || image_sel == nullptr || fn_sel == nullptr || replacement == nullptr) {
     return set_connector_error(out_err, YUKICONNECTOR_C_NULL_POINTER);
   }
+  (void)rule_driver_ensure_ihook_observer(drv, nullptr);
   uint64_t local_id = 0ULL;
   uint64_t* id_dst = out_rule_id != nullptr ? out_rule_id : &local_id;
   return run_active_rule_op(drv, out_err, [&](yukiconnector_c_error_info* err) noexcept {
@@ -1528,6 +1620,9 @@ extern "C" int32_t yukiconnector_c_rule_driver_remove_rule(
 extern "C" int32_t yukiconnector_c_rule_driver_refresh(
     yukiconnector_c_rule_driver* drv, yukiconnector_c_error_info* out_err) noexcept {
   using namespace yukiconnector::internal;
+  if (drv != nullptr) {
+    (void)rule_driver_ensure_ihook_observer(drv, nullptr);
+  }
   return run_active_rule_op(drv, out_err, [&](yukiconnector_c_error_info* err) noexcept {
     release_absent_system_bindings_locked(drv, 0U, /*match_bias=*/false);
 #if YUKICONNECTOR_HAS_IHOOK
@@ -1617,6 +1712,7 @@ extern "C" int32_t yukiconnector_c_rule_driver_add_closure_rule(
   if (drv == nullptr || image_sel == nullptr || fn_sel == nullptr || replacement == nullptr) {
     return set_connector_error(out_err, YUKICONNECTOR_C_NULL_POINTER);
   }
+  (void)rule_driver_ensure_ihook_observer(drv, nullptr);
   const size_t cap = max_bindings != 0U ? max_bindings : 64U;
   auto* node = static_cast<OwnedClosureRuleNode*>(std::calloc(1U, sizeof(OwnedClosureRuleNode)));
   auto* orig_arr = new (std::nothrow) void*[cap]();
@@ -1716,6 +1812,7 @@ extern "C" int32_t yukiconnector_c_rule_driver_add_closure_rule(
   }
   return rc;
 }
+#undef YC_OBSERVER_REGISTERING
 #undef YC_OBSERVER_DETACHING
 #endif  // YUKICONNECTOR_HAS_IHOOK
 
@@ -1728,6 +1825,7 @@ constexpr RuleDriverRuntimeOps kRuleDriverRuntimeOps = {
     yukiconnector_c_rule_driver_borrow_rules,
     yukiconnector_c_rule_driver_borrow_rules_const,
     rule_driver_set_mux_attached,
+    rule_driver_ensure_ihook_observer,
     rule_driver_reset_after_fork_child,
     rule_driver_on_private_pre_init,
     rule_driver_check_private_pre_unmap,
