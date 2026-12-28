@@ -1507,10 +1507,119 @@ void test_stealth_and_unwind_cpp_in_child(const char* explicit_path) {
       TEST_CHECK(pending && yukiconnector::stealth::recovery_pending());
       yukiconnector::stealth::set_recovery(pending, false);
       TEST_CHECK(!pending && !yukiconnector::stealth::recovery_pending());
+
+      // Exercise stealth::rebind() across direct, cached, same-replacement, and fallback paths.
+      auto measure_fn = reinterpret_cast<StrlenFn>(
+          reinterpret_cast<uintptr_t>(dlsym(dso, "yukiconnector_dlopen_measure_str")));
+      auto target_img = yukiplt::find_image_containing(fn_to_void(measure_fn));
+      TEST_CHECK(measure_fn != nullptr && static_cast<bool>(target_img) &&
+                 measure_fn("hello") == 5U);
+      static StrlenFn rebind_orig_a = nullptr;
+      static StrlenFn rebind_orig_b = nullptr;
+      auto hook_a = +[](const char* s) -> size_t {
+        return reinterpret_cast<StrlenFn>(
+                   yukiplt::load_original(reinterpret_cast<void* const*>(&rebind_orig_a)))(s) +
+               10U;
+      };
+      auto hook_b = +[](const char* s) -> size_t {
+        return reinterpret_cast<StrlenFn>(
+                   yukiplt::load_original(reinterpret_cast<void* const*>(&rebind_orig_b)))(s) +
+               20U;
+      };
+      auto hres = yukiplt::hook_symbol_named_cached(
+          yukiconnector::stealth::maps_cache(), target_img.value(), "strlen", fn_to_void(hook_a),
+          reinterpret_cast<void**>(&rebind_orig_a));
+      TEST_CHECK(hres.ok() && measure_fn("hello") == 15U);
+
+      // Direct (non-cache-window) rebind_diagnosed path.
+      yukiplt::OperationDiagnostic rdiag{};
+      TEST_CHECK(yukiconnector::stealth::rebind(hres.handle, fn_to_void(hook_b),
+                                                reinterpret_cast<void**>(&rebind_orig_b), nullptr,
+                                                0U, &rdiag)
+                     .ok());
+      TEST_CHECK(reinterpret_cast<void*>(rebind_orig_b) == fn_to_void(hook_a) &&
+                 measure_fn("hello") == 35U);
+
+      // Non-cache error (same replacement) preserves handle.
+      rdiag = {};
+      const auto same_err = yukiconnector::stealth::rebind(hres.handle, fn_to_void(hook_b), nullptr,
+                                                           nullptr, 0U, &rdiag);
+      TEST_CHECK(same_err.code == yukiplt::ErrorCode::kInvalidArgument &&
+                 rdiag.cause == yukiplt::ErrorCause::kReplacementIsCurrent);
+
+      TEST_CHECK(yukiconnector::stealth::unhook(hres.handle).ok() && measure_fn("hello") == 5U);
     }
     {
       yukiconnector::stealth::ExternalScope ext(1000U);
       TEST_CHECK(static_cast<bool>(ext) && ext.error() == 0);
+    }
+
+    // Exercise stealth::rebind() inside an active fork cache window (hit, non-cache error
+    // preserving cache window, and invalidated-cache fallback to rebind_diagnosed).
+    {
+      auto measure_fn = reinterpret_cast<StrlenFn>(
+          reinterpret_cast<uintptr_t>(dlsym(dso, "yukiconnector_dlopen_measure_str")));
+      auto target_img = yukiplt::find_image_containing(fn_to_void(measure_fn));
+      TEST_CHECK(measure_fn != nullptr && static_cast<bool>(target_img));
+      static StrlenFn fork_orig_a = nullptr;
+      static StrlenFn fork_orig_b = nullptr;
+      auto hook_a = +[](const char* s) -> size_t {
+        return reinterpret_cast<StrlenFn>(
+                   yukiplt::load_original(reinterpret_cast<void* const*>(&fork_orig_a)))(s) +
+               100U;
+      };
+      auto hook_b = +[](const char* s) -> size_t {
+        return reinterpret_cast<StrlenFn>(
+                   yukiplt::load_original(reinterpret_cast<void* const*>(&fork_orig_b)))(s) +
+               200U;
+      };
+      yukiplt::HookHandle fh;
+      {
+        yukiconnector::stealth::Operation op;
+        TEST_CHECK(static_cast<bool>(op) && yukiconnector::stealth::capture_maps().ok());
+        auto r = yukiplt::hook_symbol_named_cached(yukiconnector::stealth::maps_cache(),
+                                                   target_img.value(), "strlen", fn_to_void(hook_a),
+                                                   reinterpret_cast<void**>(&fork_orig_a));
+        TEST_CHECK(r.ok());
+        fh = std::move(r.handle);
+      }
+      const pid_t rchild = yukiconnector::stealth::fork_process(rt.raw(), fork);
+      TEST_CHECK(rchild >= 0);
+      if (rchild == 0) {
+        TEST_CHECK(yukiconnector::stealth::cache_window_active());
+        {
+          yukiconnector::stealth::Operation op;
+          TEST_CHECK(static_cast<bool>(op));
+          // Non-cache error keeps cache window active.
+          yukiplt::OperationDiagnostic diag{};
+          const auto same_err =
+              yukiconnector::stealth::rebind(fh, fn_to_void(hook_a), nullptr, nullptr, 0U, &diag);
+          TEST_CHECK(same_err.code == yukiplt::ErrorCode::kInvalidArgument &&
+                     diag.cause == yukiplt::ErrorCause::kReplacementIsCurrent &&
+                     yukiconnector::stealth::cache_window_active());
+          // Cached rebind hit keeps cache window active.
+          TEST_CHECK(yukiconnector::stealth::rebind(fh, fn_to_void(hook_b),
+                                                    reinterpret_cast<void**>(&fork_orig_b))
+                         .ok());
+          TEST_CHECK(yukiconnector::stealth::cache_window_active() && measure_fn("hi") == 302U);
+          // Invalidated fork cache falls back to rebind_diagnosed and invalidates cache window.
+          yukiconnector::stealth::maps_cache() = {};
+          void* prev = nullptr;
+          TEST_CHECK(yukiconnector::stealth::rebind(fh, fn_to_void(hook_a), &prev).ok());
+          TEST_CHECK(!yukiconnector::stealth::cache_window_active() && prev == fn_to_void(hook_b) &&
+                     measure_fn("hi") == 102U);
+          TEST_CHECK(yukiconnector::stealth::unhook(fh).ok() && measure_fn("hi") == 2U);
+        }
+        _exit(0);
+      }
+      int rchild_st = 0;
+      TEST_CHECK(waitpid(rchild, &rchild_st, 0) == rchild && WIFEXITED(rchild_st) &&
+                 WEXITSTATUS(rchild_st) == 0);
+      {
+        yukiconnector::stealth::Operation op;
+        TEST_CHECK(static_cast<bool>(op) && yukiconnector::stealth::unhook(fh).ok() &&
+                   measure_fn("hi") == 2U);
+      }
     }
 
     // [P2-9]: invalidated fork cache falls back immediately to unhook_diagnosed without recovery.

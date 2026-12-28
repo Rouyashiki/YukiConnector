@@ -1834,6 +1834,37 @@ inline void invalidate_fork_cache() noexcept { yukiconnector_c_stealth_invalidat
   }
   return error;
 }
+
+[[nodiscard]] inline yukiplt::Error rebind(yukiplt::HookHandle& handle, void* replacement,
+                                           void** out_previous = nullptr,
+                                           yukiplt::SlotReport* slots = nullptr, size_t count = 0U,
+                                           yukiplt::OperationDiagnostic* diagnostic = nullptr) {
+  if (!cache_window_active()) {
+    return yukiplt::rebind_diagnosed(handle, replacement, out_previous, slots, count, diagnostic);
+  }
+  yukiplt::OperationDiagnostic local_diag{};
+  yukiplt::OperationDiagnostic* const diag_ptr = diagnostic != nullptr ? diagnostic : &local_diag;
+  const yukiplt::Error error = yukiplt::rebind_cached(maps_cache(), handle, replacement,
+                                                      out_previous, slots, count, diag_ptr);
+  if (!error.ok()) {
+    const bool cache_error = diag_ptr->cause == yukiplt::ErrorCause::kCacheInvalid ||
+                             diag_ptr->cause == yukiplt::ErrorCause::kCacheConflict ||
+                             diag_ptr->cause == yukiplt::ErrorCause::kMapsCoverage ||
+                             (error.code == yukiplt::ErrorCode::kPermissionDenied &&
+                              ((diag_ptr->cause == yukiplt::ErrorCause::kVmaPolicy &&
+                                diag_ptr->stage == yukiplt::OperationStage::kPrepare) ||
+                               diag_ptr->stage == yukiplt::OperationStage::kRaise));
+    if (cache_error || error.code == yukiplt::ErrorCode::kIndeterminate ||
+        error.code == yukiplt::ErrorCode::kPermissionDenied ||
+        error.code == yukiplt::ErrorCode::kImageInvalidated) {
+      invalidate_fork_cache();
+    }
+    if (cache_error && handle.valid()) {
+      return yukiplt::rebind_diagnosed(handle, replacement, out_previous, slots, count, diagnostic);
+    }
+  }
+  return error;
+}
 #endif  // !defined(YUKICONNECTOR_NO_PLT_CPP_STL)
 
 [[nodiscard]] inline bool shutdown(yukiconnector_c_runtime* rt,
